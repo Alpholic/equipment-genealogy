@@ -1,0 +1,80 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  python:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ["3.11", "3.13", "3.15"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install "cryptography>=42" "pytest>=8"
+      - run: python -m pytest
+
+  # The Python code runs on SQLite. This job loads the same schema and the simulated
+  # fleet into PostgreSQL, including the triggers and the constraint that only it has.
+  postgres:
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: ["15", "19"]
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:${{ matrix.postgres }}-alpine
+        env:
+          POSTGRES_PASSWORD: only-for-this-test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 2s
+          --health-retries 30
+    env:
+      PGHOST: localhost
+      PGUSER: postgres
+      PGPASSWORD: only-for-this-test
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: python -m pip install "cryptography>=42"
+      - name: Create the schema
+        run: psql -v ON_ERROR_STOP=1 -f src/schema.sql
+      - name: Load the simulated fleet
+        run: |
+          python src/sim.py --out demo --clean
+          for table in machines parts device_keys lifecycle_events part_current_state anchor_batches
+          do
+            python -c "
+          import csv, sqlite3, sys
+          rows = sqlite3.connect('demo/server.db').execute('SELECT * FROM $table')
+          csv.writer(sys.stdout).writerows(rows)" |
+              psql -v ON_ERROR_STOP=1 -c "COPY $table FROM STDIN (FORMAT csv)"
+          done
+      - name: Check that the log refuses changes
+        run: |
+          for change in "DELETE FROM lifecycle_events" "TRUNCATE lifecycle_events CASCADE" \
+              "UPDATE lifecycle_events SET actor_id = 'someone'"
+          do
+            if psql -v ON_ERROR_STOP=1 -c "$change"; then
+              echo "the log accepted: $change" >&2
+              exit 1
+            fi
+          done
