@@ -1,0 +1,17 @@
+# The modules in src/ are run from a checkout; this is not an installable package.
+
+[project]
+name = "equipment-genealogy"
+version = "0.1.0"
+description = "Reference PoC: component genealogy, offline-signed maintenance log, remaining-life range"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+dependencies = ["cryptography>=42"]
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
