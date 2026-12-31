@@ -134,6 +134,7 @@ class IntegrityReport:
     """Everything the integrity checks found."""
 
     failures: list[str] = field(default_factory=list)
+    findings: list[tuple[int, Verdict]] = field(default_factory=list)  # by ingest_seq
     batches: list[BatchCheck] = field(default_factory=list)
     faulty: set[int] = field(default_factory=set)  # ingest_seq with unreliable content
     proven: set[int] = field(default_factory=set)
@@ -154,6 +155,7 @@ def check_integrity(
 
     for finding in audit_log([item.event for item in stored], keys):
         item = stored[finding.index]
+        report.findings.append((item.ingest_seq, finding.verdict))
         if finding.verdict in _CONTENT_FAULTS:
             report.faulty.add(item.ingest_seq)
         report.failures.append(
@@ -197,14 +199,19 @@ def _load_keys(
     return keys
 
 
+def differing_columns(item: StoredEvent) -> list[str]:
+    """Name the indexed columns that contradict the signed text of one event."""
+    try:
+        body = item.event.body()
+    except MalformedEventError:
+        return []  # there is no text to compare with, and the audit reports that
+    return [name for name in INDEXED_FIELDS if item.columns[name] != body[name]]
+
+
 def _check_columns(stored: Sequence[StoredEvent], report: IntegrityReport) -> None:
     """Compare the unsigned, indexed columns with the signed text they repeat."""
     for item in stored:
-        try:
-            body = item.event.body()
-        except MalformedEventError:
-            continue  # already reported
-        differing = [name for name in INDEXED_FIELDS if item.columns[name] != body[name]]
+        differing = differing_columns(item)
         if differing:
             names = ", ".join(differing)
             report.failures.append(f"{_describe(item)}: columns differ from signed text: {names}")
@@ -367,6 +374,47 @@ def _clock_warnings(trusted: Iterable[StoredEvent]) -> list[str]:
 # -------------------------------------------------------------------------- report
 
 
+@dataclass(frozen=True)
+class Analysis:
+    """Everything the verifier knows about one log."""
+
+    stored: list[StoredEvent]
+    report: IntegrityReport
+    timeline: Timeline
+    histories: dict[str, PartHistory]
+    warnings: list[str]
+
+    def part_worth_showing(self) -> str | None:
+        """Pick a part with a faulty event, or else the one that moved the most."""
+        for item in self.stored:
+            if item.ingest_seq in self.report.faulty and item.columns["part_id"] in self.histories:
+                return item.columns["part_id"]
+        return max(
+            self.histories, key=lambda part_id: len(self.histories[part_id].stints), default=None
+        )
+
+
+def open_log(folder: Path) -> tuple[sqlite3.Connection, LedgerAnchor]:
+    """Open a generated log read-only; raise FileNotFoundError if it is not there."""
+    database, ledger_file = (folder / DATABASE_FILE).resolve(), folder / LEDGER_FILE
+    for path in (database, ledger_file):
+        if not path.is_file():
+            raise FileNotFoundError(f"{path} not found; run sim.py first")
+    ledger = MockLedgerAnchor(ledger_file, clock=lambda: datetime.now(timezone.utc))
+    return sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True), ledger
+
+
+def analyse(db: sqlite3.Connection, ledger: LedgerAnchor) -> Analysis:
+    """Check the log, then replay it without the events that failed verification."""
+    stored = load_events(db)
+    report = check_integrity(db, stored, ledger)
+    trusted = [item for item in stored if item.ingest_seq not in report.faulty]
+    timeline = build_timeline(item.event for item in trusted)
+    histories = {part.part_id: replay_part(part, timeline) for part in load_parts(db)}
+    warnings = find_contradictions(db, trusted, timeline, histories.values())
+    return Analysis(stored, report, timeline, histories, warnings)
+
+
 def print_integrity(stored: Sequence[StoredEvent], report: IntegrityReport) -> None:
     """Print the tamper-detection and Merkle sections."""
     devices = len({item.columns["device_id"] for item in stored})
@@ -463,16 +511,6 @@ def _print_serialized(history: PartHistory, timeline: Timeline) -> None:
     print(f"  Dataset hash       {estimate.dataset_hash}")
 
 
-def _choose_part(
-    stored: Sequence[StoredEvent], report: IntegrityReport, histories: dict[str, PartHistory]
-) -> str | None:
-    """Pick a part worth showing: one with a faulty event, else the most travelled one."""
-    for item in stored:
-        if item.ingest_seq in report.faulty and item.columns["part_id"] in histories:
-            return item.columns["part_id"]
-    return max(histories, key=lambda part_id: len(histories[part_id].stints), default=None)
-
-
 def main(argv: list[str] | None = None) -> int:
     """Command-line entry point: 0 if intact, 1 if not, 2 if it could not be checked."""
     parser = argparse.ArgumentParser(description="Verify a maintenance log and show one part.")
@@ -480,32 +518,26 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--part", help="part to show (default: an interesting one)")
     args = parser.parse_args(argv)
 
-    database = (args.folder / DATABASE_FILE).resolve()
-    ledger_file = args.folder / LEDGER_FILE
-    for path in (database, ledger_file):
-        if not path.is_file():
-            print(f"error: {path} not found; run sim.py first", file=sys.stderr)
-            return 2
-    ledger = MockLedgerAnchor(ledger_file, clock=lambda: datetime.now(timezone.utc))
-    db = sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True)
+    try:
+        db, ledger = open_log(args.folder)
+    except FileNotFoundError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     try:
         if args.part and not db.execute(
             "SELECT 1 FROM parts WHERE part_id = ?", (args.part,)
         ).fetchone():
             print(f"error: no part {args.part!r} on file", file=sys.stderr)
             return 2
-
-        stored = load_events(db)
-        report = check_integrity(db, stored, ledger)
-        trusted = [item for item in stored if item.ingest_seq not in report.faulty]
-        timeline = build_timeline(item.event for item in trusted)
-        histories = {part.part_id: replay_part(part, timeline) for part in load_parts(db)}
-
-        print_integrity(stored, report)
-        print_contradictions(find_contradictions(db, trusted, timeline, histories.values()))
-        part_id = args.part or _choose_part(stored, report, histories)
+        analysis = analyse(db, ledger)
+        report = analysis.report
+        print_integrity(analysis.stored, report)
+        print_contradictions(analysis.warnings)
+        part_id = args.part or analysis.part_worth_showing()
         if part_id is not None:
-            print_passport(db, part_id, stored, report, timeline, histories)
+            print_passport(
+                db, part_id, analysis.stored, report, analysis.timeline, analysis.histories
+            )
     finally:
         db.close()
 

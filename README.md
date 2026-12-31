@@ -83,6 +83,7 @@ Requires Python 3.11 or later.
 python -m pip install "cryptography>=42" "pytest>=8"
 python src/sim.py --out demo
 python src/verify.py demo
+python src/dashboard.py demo --open
 python -m pytest
 ```
 
@@ -118,10 +119,16 @@ RESULT  NOT INTACT, see the lines marked FAIL
 The exit code is 0 for an intact log, 1 for a damaged one and 2 if it could not be checked.
 Use `--part` to choose a part, and `sim.py --clean` to generate data without the tampering.
 
+`dashboard.py` writes the same results to `demo/dashboard.html`, in English and Turkish: the
+state of the log, the fleet, and a passport for every serialised part. The page is a single
+file that needs no server or network. It is a snapshot and checks nothing itself, so use
+`verify.py` to check a log that someone else gives you.
+
 ## Scope
 
 **Included:** signing, offline queueing, idempotent upload, append-only storage, corrections,
-Merkle anchoring to a mock ledger, usage hours, a remaining-life range, and a verifier.
+Merkle anchoring to a mock ledger, usage hours, a remaining-life range, a verifier, and a
+read-only results page.
 
 **Left out:** a network API, user accounts, key storage in hardware, a real ledger, sensor
 integration, nested assemblies, and any life model fitted to real failures.
@@ -140,6 +147,8 @@ shortcuts this PoC takes. Read it before reusing anything here.
 | `src/life_model.py` | Corrections, usage hours, rebuilds, remaining life |
 | `src/sim.py` | Synthetic fleet and a stand-in server |
 | `src/verify.py` | Command-line verifier |
+| `src/dashboard.py` | Writes the verifier's results to a web page |
+| `src/dashboard.html` | Template for that page |
 | `docs/data-model.md` | Tables, event format and the rules for reading them |
 | `docs/limitations.md` | Known limits and PoC shortcuts |
 

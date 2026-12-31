@@ -1,0 +1,485 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fleet maintenance log</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --yellow: light-dark(#ffc524, #e3a90f);
+  --on-yellow: #1c1a14;
+  --surface: light-dark(#ffffff, #191919);
+  --sunken: light-dark(#f4f3ef, #232322);
+  --ink: light-dark(#191919, #efefef);
+  --ink-2: light-dark(#5f5f5f, #a6a6a6);
+  --rule: light-dark(#e2e0da, #353533);
+  --axis: light-dark(#c2c2c2, #4a4a4a);
+  --data: light-dark(#257de0, #338ced);
+  --track: light-dark(#cce3fd, #17395f);
+  --good: #0aac23;
+  --warning: #fbb315;
+  --critical: #dc3c3d;
+  --critical-wash: light-dark(#fdeceb, #3a1e1e);
+  --sign: Bahnschrift, "DIN Alternate", "Roboto Condensed", "Arial Narrow", system-ui, sans-serif;
+}
+* { box-sizing: border-box; min-width: 0; }
+body { margin: 0; background: var(--surface); color: var(--ink); font: 16px/1.5 system-ui, "Segoe UI", sans-serif; }
+h1, h2, h3 { font-family: var(--sign); line-height: 1.1; margin: 0; font-weight: 600; }
+p { margin: 0; }
+button, select { font: inherit; color: inherit; }
+button { cursor: pointer; }
+:focus-visible { outline: 3px solid var(--data); outline-offset: 2px; }
+.wrap { max-width: 1280px; margin: 0 auto; padding-inline: max(16px, 3vw); }
+.soft { color: var(--ink-2); }
+.small { font-size: 14px; }
+[hidden] { display: none !important; }
+
+/* verdict */
+header { background: var(--yellow); color: var(--on-yellow); padding-block: 20px 28px; }
+header :focus-visible { outline-color: var(--on-yellow); }
+.bar { display: flex; justify-content: space-between; align-items: center; gap: 16px; }
+.languages { display: flex; border: 1.5px solid var(--on-yellow); border-radius: 6px; overflow: hidden; }
+.languages button { border: 0; background: none; min-width: 44px; min-height: 36px; }
+.languages button[aria-pressed="true"] { background: var(--on-yellow); color: var(--yellow); }
+h1 { font-size: clamp(32px, 5vw, 52px); margin-block: 18px 8px; }
+.lead { font-size: 18px; max-width: 62ch; }
+.figures { display: flex; flex-wrap: wrap; gap: 14px 44px; margin: 22px 0 0; }
+.figures div { display: flex; flex-direction: column-reverse; }
+.figures dd { margin: 0; font: 600 30px/1.1 var(--sign); }
+.figures dt { font-size: 14px; }
+.caveat { margin-top: 20px; padding-top: 12px; border-top: 1.5px solid var(--on-yellow); max-width: 78ch; }
+
+/* problems */
+.problems { background: var(--critical-wash); padding-block: 22px; }
+.problems h2, .notes h2 { font-size: 22px; margin-bottom: 10px; }
+.problems ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
+.problems li { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; }
+.problems li > div { flex: 1 1 320px; }
+.action { background: var(--ink); color: var(--surface); border: 0; border-radius: 6px; padding: 9px 16px; min-height: 44px; }
+details { margin-top: 12px; }
+summary { cursor: pointer; padding-block: 6px; }
+pre { margin: 6px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; font: 13px/1.55 ui-monospace, Consolas, monospace; }
+
+/* states: always a sign and a word, never colour alone */
+.state { display: inline-flex; align-items: center; gap: 7px; }
+.sign { flex: none; display: inline-grid; place-items: center; width: 18px; height: 18px; border-radius: 50%; font: 700 12px/1 system-ui, sans-serif; color: #fff; background: var(--axis); }
+.sign.proven { background: var(--good); }
+.sign.failed, .sign.unproven { background: var(--critical); }
+.sign.inspect { background: var(--warning); color: #0b0b0b; }
+.sign.waiting { background: var(--ink-2); color: var(--surface); }
+
+/* fleet and passport */
+.columns { display: grid; grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr); gap: 40px; padding-block: 32px 48px; align-items: start; }
+.columns h2 { font-size: 26px; }
+.columns > section > .soft { margin-top: 4px; }
+.fleet { margin-top: 16px; }
+.row { display: grid; grid-template-columns: 64px repeat(var(--positions), minmax(0, 1fr)); gap: 4px; align-items: stretch; border-top: 1px solid var(--rule); padding-block: 4px; }
+.row.head { border: 0; font-size: 14px; color: var(--ink-2); align-items: end; }
+.row.head span { padding-inline: 8px; }
+.row h3 { font-size: 18px; align-self: center; }
+.cell { display: grid; gap: 5px; align-content: center; text-align: start; background: none; border: 0; border-radius: 6px; padding: 7px 8px; min-height: 48px; }
+.cell:hover { background: var(--sunken); }
+.cell[aria-pressed="true"] { background: var(--sunken); box-shadow: inset 0 0 0 2px var(--ink); }
+.cell .top { display: flex; justify-content: space-between; align-items: center; gap: 4px; font-size: 14px; }
+.cell .place { display: none; }
+.cell b { font-variant-numeric: tabular-nums; font-weight: 600; }
+.meter { display: block; height: 8px; border-radius: 0 4px 4px 0; background: var(--track); overflow: hidden; }
+.meter i { display: block; height: 100%; background: var(--data); border-radius: 0 4px 4px 0; }
+.key { display: flex; flex-wrap: wrap; gap: 6px 22px; margin-top: 14px; }
+
+.pick { display: grid; gap: 4px; margin-top: 14px; }
+select { background: var(--surface); border: 1.5px solid var(--axis); border-radius: 6px; padding: 9px 10px; min-height: 44px; width: 100%; }
+#passport { position: sticky; top: 16px; max-height: calc(100vh - 32px); overflow-y: auto; scrollbar-width: thin; padding: 22px; background: var(--sunken); border-radius: 10px; }
+#passport h3 { font-size: 18px; margin-top: 24px; }
+.alert { display: flex; gap: 10px; align-items: flex-start; margin-top: 14px; padding: 12px 14px; border-radius: 6px; background: var(--critical-wash); }
+.alert .sign { margin-top: 3px; }
+.remaining { font: 600 34px/1.15 var(--sign); margin-top: 6px; }
+.life { margin-top: 14px; }
+.life svg { display: block; width: 100%; height: 74px; overflow: visible; }
+svg text { fill: var(--ink-2); font: 13px system-ui, sans-serif; }
+.facts { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 20px; margin: 18px 0 0; }
+.facts dt { font-size: 14px; color: var(--ink-2); }
+.facts dd { margin: 0; font-weight: 600; }
+.stint { display: grid; grid-template-columns: 56px 1fr 64px; gap: 10px; align-items: center; min-height: 28px; }
+.stint .lane { position: relative; height: 14px; background: linear-gradient(var(--rule), var(--rule)) center / 100% 1px no-repeat; }
+.stint .lane i { position: absolute; inset-block: 0; background: var(--data); border-radius: 3px; min-width: 4px; }
+.stint .num { text-align: end; font-variant-numeric: tabular-nums; }
+.years { display: grid; grid-template-columns: 56px 1fr 64px; gap: 10px; font-size: 13px; color: var(--ink-2); }
+.years .lane { position: relative; height: 18px; }
+.years span span { position: absolute; }
+table { width: 100%; border-collapse: collapse; margin-top: 8px; font-size: 14px; }
+th { text-align: start; font-weight: 400; color: var(--ink-2); }
+th, td { padding: 7px 10px 7px 0; vertical-align: top; border-bottom: 1px solid var(--rule); }
+td:last-child, th:last-child { padding-inline-end: 0; }
+td small { display: block; font-size: 13px; color: var(--ink-2); }
+tr.failed td { background: var(--critical-wash); }
+tr.failed s { text-decoration-thickness: 2px; }
+.hash { overflow-wrap: anywhere; font: 13px/1.5 ui-monospace, Consolas, monospace; }
+footer { border-top: 1px solid var(--rule); padding-block: 18px 40px; }
+#tip { position: fixed; z-index: 5; pointer-events: none; max-width: 260px; background: var(--ink); color: var(--surface); border-radius: 6px; padding: 8px 11px; font-size: 14px; }
+#tip b { display: block; }
+
+@media (max-width: 1040px) {
+  .columns { grid-template-columns: minmax(0, 1fr); }
+  #passport { position: static; max-height: none; }
+}
+@media (max-width: 700px) {
+  .row { grid-template-columns: repeat(2, minmax(0, 1fr)); padding-block: 12px; }
+  .row h3 { grid-column: 1 / -1; }
+  .row.head { display: none; }
+  .cell { grid-template-columns: minmax(0, 1fr); }
+  .cell .place { display: block; font-size: 14px; color: var(--ink-2); }
+  #passport { padding: 16px; }
+}
+@media print { .languages, .action, .pick { display: none; } #passport { max-height: none; position: static; } }
+</style>
+</head>
+<body>
+<header><div class="wrap" id="verdict"></div></header>
+<div class="problems" id="problems" hidden></div>
+<main class="wrap columns">
+  <section id="fleet"></section>
+  <section id="passport"></section>
+</main>
+<footer class="wrap small soft" id="footer"></footer>
+<div id="tip" role="tooltip" hidden></div>
+<noscript><p class="wrap">This page needs JavaScript. The same results are available from <code>python src/verify.py</code>.</p></noscript>
+
+<script type="application/json" id="data">__DASHBOARD_DATA__</script>
+<script>
+{
+"use strict";
+const data = JSON.parse(document.getElementById("data").textContent);
+const parts = new Map(data.parts.map((part) => [part.id, part]));
+
+const TEXT = {
+  en: {
+    title: "Fleet maintenance log", language: "Language",
+    intact: "The log is intact", broken: "The log is not intact",
+    leadIntact: (n) => `All ${n} records are as they were signed.`,
+    leadFailed: (k, n) => `Records with a problem: ${k} of ${n}.`,
+    leadMissing: (k) => `Missing records: ${k}.`,
+    leadOther: "The records themselves check out, but the log as a whole does not.",
+    caveat: "This shows whether records were changed afterwards. It cannot show that the maintenance was really done, or that a meter reading was right.",
+    events: "records", proven: "proven against the ledger", unanchored: "not in the ledger yet", failed: "with a problem",
+    newest: (k) => `The newest ${k} records are not in the ledger yet. If they were cut off the end, it would not show.`,
+    problems: "What is wrong", record: "Record", open: "Open passport",
+    raw: "Full verifier output (English)",
+    warnings: "Records that contradict each other",
+    fleet: "Fleet", fleetHint: "How much of its design life each part has used. Choose a part to see its passport.",
+    used: "Effective age as a share of design life", inspectKey: "Inspect: the weakest parts would be worn out by now",
+    failedKey: "Has a failed record",
+    empty: "Empty", part: "Part", all: "Part passport",
+    INSTALLED: "Fitted", REMOVED: "Off the machine", IN_STOCK: "In stock", RETIRED: "Retired",
+    on: (machine, place) => `On ${machine}, ${place}`,
+    leftOut: (list) => `Record ${list} failed verification. It is not used in the figures below.`,
+    remaining: "Remaining life", retired: "None. This part is retired.", noDesign: "Not estimated: no design life on file.",
+    range: (a, b) => `${a} to ${b} h`, assumed: "A range based on assumed percentages, not on failure data. Not for maintenance decisions.",
+    age: "Effective age", life: "expected life", hours: "Total hours run", rebuilds: "Rebuilds", design: "Design life",
+    where: "Where it worked", now: "now", history: "Records", date: "Date", event: "Event", machine: "Machine", check: "Check",
+    s_proven: "Proven", s_failed: "Failed", s_waiting: "Not in ledger yet", s_unproven: "Not proven",
+    reproduce: "How this was calculated", model: "Model", dataset: "Dataset hash",
+    footer: (when) => `Snapshot written ${when}. The page runs no checks itself; to check the log, run verify.py.`,
+    tipLeft: "Remaining", tipAge: "Effective age", tipHours: "Total hours",
+    types: { INSTALL: "Fitted", REMOVE: "Removed", INSPECT: "Inspection", REPAIR: "Repair", REBUILD: "Rebuild", METER_READING: "Meter reading", RETIRE: "Retired", CORRECTION: "Correction" },
+    names: { ENGINE: "Engine", MAIN_PUMP: "Main pump", HYDRAULIC_PUMP: "Hydraulic pump", SWING_MOTOR: "Swing motor", FINAL_DRIVE: "Final drive", FINAL_DRIVE_L: "Final drive, left", FINAL_DRIVE_R: "Final drive, right" },
+    details: { OK: "OK", WORN: "Worn" },
+    verdicts: {
+      MALFORMED: "The stored text is not a valid record.", HASH_MISMATCH: "The text was changed after it was signed.",
+      UNKNOWN_KEY: "No key on file for this device.", BAD_SIGNATURE: "The device did not sign this content.",
+      DUPLICATE: "The record is stored twice.", ID_CONFLICT: "Its id is already used for other content.",
+      SEQ_GAP: "Earlier records of this device are missing.", SEQ_REUSED: "The device already used this sequence number.",
+      BROKEN_LINK: "It does not link to the device's previous record.",
+      COLUMNS_DIFFER: "The searchable copy differs from the signed text. The signed text is used here." },
+  },
+  tr: {
+    title: "Filo bakım kayıtları", language: "Dil",
+    intact: "Kayıtlar sağlam", broken: "Kayıtlar sağlam değil",
+    leadIntact: (n) => `${n} kaydın hepsi imzalandığı gibi duruyor.`,
+    leadFailed: (k, n) => `${n} kayıttan ${k} tanesi sorunlu.`,
+    leadMissing: (k) => `Eksik kayıt sayısı: ${k}.`,
+    leadOther: "Kayıtlar tek tek geçerli, ama günlüğün bütününde sorun var.",
+    caveat: "Bu sonuç, kayıtların sonradan değiştirilip değiştirilmediğini gösterir. Bakımın gerçekten yapıldığını veya sayacın doğru okunduğunu göstermez.",
+    events: "kayıt", proven: "defterle kanıtlandı", unanchored: "henüz defterde değil", failed: "sorunlu",
+    newest: (k) => `En yeni ${k} kayıt henüz defterde değil; sondan kesilip silinseler fark edilmezdi.`,
+    problems: "Bulunan sorunlar", record: "Kayıt", open: "Pasaportu aç",
+    raw: "Doğrulayıcının tam çıktısı (İngilizce)",
+    warnings: "Birbiriyle çelişen kayıtlar",
+    fleet: "Filo", fleetHint: "Her parça tasarım ömrünün ne kadarını kullandı? Pasaportunu görmek için bir parça seç.",
+    used: "Etkin yaşın tasarım ömrüne oranı", inspectKey: "Muayene et: en zayıf parçalar bu yaşta aşınmış olurdu",
+    failedKey: "Doğrulamadan geçmeyen kaydı var",
+    empty: "Boş", part: "Parça", all: "Parça pasaportu",
+    INSTALLED: "Takılı", REMOVED: "Sökülmüş", IN_STOCK: "Depoda", RETIRED: "Hurdaya ayrılmış",
+    on: (machine, place) => `${machine} üzerinde, ${place}`,
+    leftOut: (list) => `${list} numaralı kayıt doğrulamadan geçmedi. Aşağıdaki hesaplarda kullanılmadı.`,
+    remaining: "Kalan ömür", retired: "Yok. Bu parça hurdaya ayrılmış.", noDesign: "Hesaplanmadı: tasarım ömrü kayıtlı değil.",
+    range: (a, b) => `${a} – ${b} saat`, assumed: "Arıza verisine değil, varsayılan yüzdelere dayanan bir aralık. Bakım kararı için kullanma.",
+    age: "Etkin yaş", life: "beklenen ömür", hours: "Toplam çalışma", rebuilds: "Yenileme", design: "Tasarım ömrü",
+    where: "Çalıştığı makineler", now: "şimdi", history: "Kayıtlar", date: "Tarih", event: "Olay", machine: "Makine", check: "Kontrol",
+    s_proven: "Kanıtlandı", s_failed: "Geçmedi", s_waiting: "Defterde değil", s_unproven: "Kanıtlanamadı",
+    reproduce: "Nasıl hesaplandı", model: "Model", dataset: "Veri özeti (hash)",
+    footer: (when) => `${when} tarihli görüntü. Bu sayfa kendisi kontrol yapmaz; kayıtları kontrol etmek için verify.py çalıştırılır.`,
+    tipLeft: "Kalan", tipAge: "Etkin yaş", tipHours: "Toplam çalışma",
+    types: { INSTALL: "Takıldı", REMOVE: "Söküldü", INSPECT: "Muayene", REPAIR: "Onarım", REBUILD: "Yenileme", METER_READING: "Sayaç okuma", RETIRE: "Hurdaya ayrıldı", CORRECTION: "Düzeltme" },
+    names: { ENGINE: "Motor", MAIN_PUMP: "Ana pompa", HYDRAULIC_PUMP: "Hidrolik pompa", SWING_MOTOR: "Dönüş motoru", FINAL_DRIVE: "Cer redüktörü", FINAL_DRIVE_L: "Cer redüktörü, sol", FINAL_DRIVE_R: "Cer redüktörü, sağ" },
+    details: { OK: "Sağlam", WORN: "Aşınmış", worn: "aşınmış", "beyond repair": "onarılamaz durumda", "shaft seal replaced": "mil keçesi değiştirildi" },
+    verdicts: {
+      MALFORMED: "Saklanan metin geçerli bir kayıt değil.", HASH_MISMATCH: "Metin imzalandıktan sonra değiştirilmiş.",
+      UNKNOWN_KEY: "Bu cihaz için kayıtlı anahtar yok.", BAD_SIGNATURE: "Bu içeriği cihaz imzalamamış.",
+      DUPLICATE: "Kayıt iki kez saklanmış.", ID_CONFLICT: "Kimliği başka bir içerik için kullanılmış.",
+      SEQ_GAP: "Bu cihazın önceki kayıtları eksik.", SEQ_REUSED: "Cihaz bu sıra numarasını daha önce kullanmış.",
+      BROKEN_LINK: "Cihazın önceki kaydına bağlanmıyor.",
+      COLUMNS_DIFFER: "Arama için tutulan kopya imzalı metinden farklı. Burada imzalı metin kullanıldı." },
+  },
+};
+
+// The log is untrusted: everything goes in as text, never as markup.
+function el(tag, attributes = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [name, value] of Object.entries(attributes)) {
+    if (name.startsWith("on")) node.addEventListener(name.slice(2), value);
+    else if (value !== null && value !== false) node.setAttribute(name, value === true ? "" : value);
+  }
+  node.append(...children.flat().filter((child) => child !== null && child !== undefined));
+  return node;
+}
+function svg(tag, attributes, text) {
+  const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [name, value] of Object.entries(attributes)) node.setAttribute(name, value);
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+let language = "en";
+let selected = null;
+let t = TEXT.en;
+const number = (value) => value.toLocaleString(language);
+const hours = (value) => `${number(value)} ${language === "tr" ? "saat" : "h"}`;
+const day = (iso) => new Date(iso).toLocaleDateString(language === "tr" ? "tr" : "en-GB", { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" });
+const plain = (code) => { const text = String(code ?? "").replaceAll("_", " ").toLowerCase(); return text.charAt(0).toUpperCase() + text.slice(1); };
+const lookup = (table, code) => (Object.hasOwn(table, code) ? table[code] : null);
+const name = (code) => lookup(t.names, code) ?? plain(code);
+const usedShare = (part) => (part.design_life ? part.age / part.design_life : null);
+const needsInspection = (part) => part.status === "INSTALLED" && part.life !== null && part.life.low === 0;
+const failedSeqs = (part) => part.events.filter((event) => event.state === "failed").map((event) => event.seq);
+const SIGNS = { proven: "✓", failed: "!", unproven: "!", waiting: "…", inspect: "?" };
+const sign = (kind) => el("span", { class: `sign ${kind}`, "aria-hidden": "true" }, SIGNS[kind]);
+
+/* ---------------------------------------------------------------- verdict */
+function drawVerdict() {
+  const { events, proven, unanchored, failed, missing } = data.counts;
+  const problems = [failed ? t.leadFailed(number(failed), number(events)) : null, missing ? t.leadMissing(number(missing)) : null].filter(Boolean);
+  const lead = data.intact ? t.leadIntact(number(events)) : problems.join(" ") || t.leadOther;
+  const figures = [[events, t.events], [proven, t.proven], [unanchored, t.unanchored], [failed, t.failed]];
+  document.getElementById("verdict").replaceChildren(
+    el("div", { class: "bar" },
+      el("span", {}, t.title),
+      el("div", { class: "languages", role: "group", "aria-label": t.language },
+        ["tr", "en"].map((code) => el("button", { type: "button", id: `language-${code}`, lang: code, "aria-pressed": String(code === language), onclick: () => setLanguage(code) }, code.toUpperCase())))),
+    el("h1", {}, data.intact ? t.intact : t.broken),
+    el("p", { class: "lead" }, lead),
+    el("dl", { class: "figures" }, figures.map(([value, label]) => el("div", {}, el("dt", {}, label), el("dd", {}, number(value))))),
+    el("p", { class: "caveat" }, t.caveat, unanchored ? ` ${t.newest(number(unanchored))}` : null));
+}
+
+function drawProblems() {
+  const box = document.getElementById("problems");
+  box.hidden = data.failures.length + data.warnings.length === 0;
+  if (box.hidden) return;
+  const items = data.findings.map((event) => el("li", {},
+    sign("failed"),
+    el("div", {},
+      el("strong", {}, `${t.record} ${event.seq}: ${event.verdicts.map((code) => lookup(t.verdicts, code) ?? code).join(" ")}`),
+      el("div", { class: "small" }, [lookup(t.types, event.type) ?? plain(event.type), event.part, event.machine, day(event.at)].filter(Boolean).join(" · "))),
+    parts.has(event.part) ? el("button", { type: "button", class: "action", onclick: () => select(event.part, true) }, t.open) : null));
+  if (data.counts.missing) items.push(el("li", {}, sign("failed"), el("div", {}, el("strong", {}, t.leadMissing(number(data.counts.missing))))));
+  const raw = [...data.failures.map((line) => `FAIL  ${line}`), ...data.warnings.map((line) => `WARN  ${line}`)].join("\n");
+  box.replaceChildren(el("div", { class: "wrap" },
+    el("h2", {}, data.failures.length ? t.problems : t.warnings),
+    items.length ? el("ul", {}, items) : null,
+    el("details", { open: items.length === 0 }, el("summary", { class: "small" }, t.raw), el("pre", {}, raw))));
+}
+
+/* ------------------------------------------------------------------ fleet */
+function drawFleet() {
+  const at = new Map(data.parts.filter((part) => part.machine).map((part) => [`${part.machine}|${part.position}`, part]));
+  const cell = (machine, position) => {
+    const part = at.get(`${machine}|${position}`);
+    if (!part) return el("div", { class: "cell soft" }, el("span", { class: "place" }, name(position)), t.empty);
+    const share = usedShare(part);
+    const mark = failedSeqs(part).length ? "failed" : needsInspection(part) ? "inspect" : null;
+    const label = [part.id, name(position), machine, share === null ? null : percent(share), mark === "failed" ? t.failedKey : mark ? t.inspectKey : null];
+    const tip = [part.id, `${t.tipAge}: ${hours(part.age)}`, `${t.tipHours}: ${hours(part.hours)}`];
+    if (part.life) tip.push(`${t.tipLeft}: ${t.range(number(part.life.low), number(part.life.high))}`);
+    return el("button", { type: "button", class: "cell", "data-part": part.id, "data-tip": JSON.stringify(tip), "aria-pressed": String(part.id === selected), "aria-label": label.filter(Boolean).join(", "), onclick: () => select(part.id, true) },
+      el("span", { class: "place" }, name(position)),
+      el("span", { class: "top" }, el("b", {}, share === null ? "–" : percent(share)), mark ? sign(mark) : null),
+      el("span", { class: "meter" }, el("i", { style: `width:${Math.min(100, (share ?? 0) * 100)}%` })));
+  };
+  document.getElementById("fleet").replaceChildren(
+    el("h2", {}, t.fleet),
+    el("p", { class: "soft" }, t.fleetHint),
+    el("div", { class: "fleet", style: `--positions:${data.positions.length}` },
+      el("div", { class: "row head", "aria-hidden": "true" }, el("span", {}), data.positions.map((position) => el("span", {}, name(position)))),
+      data.machines.map((machine) => el("div", { class: "row" }, el("h3", {}, machine), data.positions.map((position) => cell(machine, position))))),
+    el("div", { class: "key small soft" },
+      el("span", { class: "state" }, el("span", { class: "meter", style: "width:36px" }, el("i", { style: "width:55%" })), t.used),
+      el("span", { class: "state" }, sign("inspect"), t.inspectKey),
+      el("span", { class: "state" }, sign("failed"), t.failedKey)));
+}
+// Rounded down, so that a part just below the inspection limit does not appear to be on it.
+const percent = (share) => (language === "tr" ? `%${Math.floor(share * 100)}` : `${Math.floor(share * 100)}%`);
+
+/* --------------------------------------------------------------- passport */
+function drawPassport() {
+  const box = document.getElementById("passport");
+  const part = parts.get(selected);
+  const groups = ["INSTALLED", "IN_STOCK", "REMOVED", "RETIRED"].map((status) => {
+    const members = data.parts.filter((other) => other.status === status);
+    return members.length ? el("optgroup", { label: t[status] }, members.map((other) => el("option", { value: other.id, selected: other.id === selected }, `${other.id} · ${name(other.type)}${other.machine ? ` · ${other.machine}` : ""}`))) : null;
+  });
+  const content = [
+    el("h2", {}, t.all),
+    el("div", { class: "pick" }, el("label", { for: "part", class: "small soft" }, t.part), el("select", { id: "part", onchange: (event) => select(event.target.value, false) }, groups)),
+  ];
+  if (part) content.push(...passport(part));
+  box.replaceChildren(...content.filter(Boolean));
+  drawLife(part);
+}
+
+function passport(part) {
+  const failed = failedSeqs(part);
+  const place = part.machine ? t.on(part.machine, name(part.position)) : t[part.status];
+  const fact = (label, value) => el("div", {}, el("dt", {}, label), el("dd", {}, value));
+  return [
+    el("p", { style: "margin-top:14px" }, el("strong", {}, name(part.type)), ` · ${place}`),
+    failed.length ? el("div", { class: "alert" }, sign("failed"), el("p", {}, t.leftOut(failed.join(", ")))) : null,
+    el("h3", {}, t.remaining),
+    part.life ? el("p", { class: "remaining" }, t.range(number(part.life.low), number(part.life.high))) : el("p", {}, part.status === "RETIRED" ? t.retired : t.noDesign),
+    part.life ? el("p", { class: "small soft" }, t.assumed) : null,
+    part.life ? el("div", { class: "life", id: "life" }) : null,
+    el("dl", { class: "facts" },
+      fact(t.hours, hours(part.hours)), fact(t.age, hours(part.age)),
+      fact(t.rebuilds, number(part.rebuilds)), part.design_life ? fact(t.design, hours(part.design_life)) : null),
+    part.stints.length ? el("h3", {}, t.where) : null,
+    part.stints.length ? stints(part) : null,
+    el("h3", {}, t.history),
+    records(part),
+    part.life ? el("details", {}, el("summary", { class: "small" }, t.reproduce),
+      el("dl", { class: "facts", style: "grid-template-columns:1fr" }, fact(t.model, part.life.model), el("div", {}, el("dt", {}, t.dataset), el("dd", { class: "hash" }, part.life.dataset)))) : null,
+  ];
+}
+
+function drawLife(part) {
+  const box = document.getElementById("life");
+  if (!box) return;
+  const [low, high] = data.life_percent.map((share) => (part.design_life * share) / 100);
+  const width = box.clientWidth;
+  const end = Math.max(high, part.age) * 1.02;
+  const x = (value) => (value / end) * width;
+  const top = 26;
+  const anchor = (value) => (x(value) < 60 ? "start" : x(value) > width - 60 ? "end" : "middle");
+  const picture = svg("svg", { role: "img", "aria-label": `${t.age}: ${hours(part.age)}. ${t.life}: ${hours(low)} – ${hours(high)}` });
+  picture.append(
+    svg("rect", { x: x(low), y: top, width: x(high) - x(low), height: 16, rx: 4, fill: "var(--track)" }),
+    svg("path", { d: `M0 ${top}h${Math.max(0, x(part.age) - 4)}q4 0 4 4v8q0 4 -4 4H0z`, fill: "var(--data)" }),
+    svg("line", { x1: 0, x2: width, y1: top + 16.5, y2: top + 16.5, stroke: "var(--axis)" }),
+    svg("text", { x: Math.max(0, Math.min(x(part.age), width)), y: 16, "text-anchor": anchor(part.age) }, `${t.age} ${number(part.age)}`),
+    svg("text", { x: x(high), y: top + 36, "text-anchor": "end" }, `${t.life}: ${number(low)} – ${number(high)}`));
+  box.replaceChildren(picture);
+}
+
+function stints(part) {
+  const [start, end] = data.period.map((iso) => new Date(iso).getTime());
+  const place = (time) => ((time - start) / (end - start || 1)) * 100;
+  const years = [];
+  for (let year = new Date(start).getUTCFullYear(); year <= new Date(end).getUTCFullYear(); year += 1) {
+    years.push(el("span", { style: `left:${Math.max(0, place(Date.UTC(year, 0, 1)))}%` }, String(year)));
+  }
+  return el("div", { style: "margin-top:8px" },
+    part.stints.map((stint) => {
+      const from = place(new Date(stint.from).getTime());
+      const to = stint.to ? place(new Date(stint.to).getTime()) : 100;
+      const tip = [hours(stint.hours), `${stint.machine}, ${name(stint.position)}`, `${day(stint.from)} – ${stint.to ? day(stint.to) : t.now}`];
+      return el("div", { class: "stint", tabindex: "0", "data-tip": JSON.stringify(tip), "aria-label": tip.join(", ") },
+        el("strong", {}, stint.machine),
+        el("span", { class: "lane" }, el("i", { style: `left:${from}%;width:${Math.max(0, to - from)}%` })),
+        el("span", { class: "num small" }, hours(stint.hours)));
+    }),
+    el("div", { class: "years", "aria-hidden": "true" }, el("span", {}), el("span", { class: "lane" }, years), el("span", {})));
+}
+
+function records(part) {
+  const row = (event) => {
+    const detail = event.detail === null ? null : lookup(t.details, event.detail) ?? event.detail;
+    return el("tr", { class: event.state },
+      el("td", {}, day(event.at), el("small", {}, `${t.record} ${event.seq}`)),
+      el("td", {}, lookup(t.types, event.type) ?? plain(event.type), detail === null ? null : el("small", {}, event.state === "failed" ? el("s", {}, detail) : detail)),
+      el("td", {}, event.machine ?? "–", typeof event.meter === "number" ? el("small", {}, hours(event.meter)) : null),
+      el("td", {}, el("span", { class: "state" }, sign(event.state), t[`s_${event.state}`])));
+  };
+  return el("table", {},
+    el("thead", {}, el("tr", {}, [t.date, t.event, t.machine, t.check].map((label) => el("th", { scope: "col" }, label)))),
+    el("tbody", {}, part.events.map(row)));
+}
+
+/* ------------------------------------------------------------ interaction */
+function select(id, reveal) {
+  selected = id;
+  history.replaceState(null, "", `#${encodeURIComponent(id)}`);
+  for (const cell of document.querySelectorAll(".cell[data-part]")) cell.setAttribute("aria-pressed", String(cell.dataset.part === id));
+  redraw(drawPassport);
+  const box = document.getElementById("passport");
+  box.scrollTop = 0;
+  if (reveal && (box.getBoundingClientRect().top > innerHeight * 0.6 || box.getBoundingClientRect().bottom < 0)) box.scrollIntoView({ block: "start" });
+}
+function redraw(draw) {
+  // Drawing replaces the controls, so give the focus back to the one in use.
+  const focused = document.activeElement?.id;
+  draw();
+  if (focused) document.getElementById(focused)?.focus({ preventScroll: true });
+}
+function partInAddress() {
+  try { return parts.get(decodeURIComponent(location.hash.slice(1)))?.id ?? null; } catch { return null; }
+}
+function setLanguage(code) {
+  language = code;
+  t = TEXT[code];
+  document.documentElement.lang = code;
+  document.title = t.title;
+  try { localStorage.setItem("language", code); } catch { /* storage may be blocked for local files */ }
+  redraw(() => { drawVerdict(); drawProblems(); drawFleet(); drawPassport(); });
+  document.getElementById("footer").textContent = t.footer(new Date(data.created_at).toLocaleString(code === "tr" ? "tr" : "en-GB", { dateStyle: "medium", timeStyle: "short" }));
+}
+
+const tip = document.getElementById("tip");
+function showTip(target, x, y) {
+  const [value, ...rest] = JSON.parse(target.dataset.tip);
+  tip.replaceChildren(el("b", {}, value), ...rest.map((line) => el("div", {}, line)));
+  tip.hidden = false;
+  tip.style.left = `${Math.max(8, Math.min(x + 14, innerWidth - tip.offsetWidth - 8))}px`;
+  tip.style.top = `${y + 18 + tip.offsetHeight > innerHeight ? y - tip.offsetHeight - 10 : y + 18}px`;
+}
+document.addEventListener("pointermove", (event) => {
+  const target = event.target.closest?.("[data-tip]");
+  if (target) showTip(target, event.clientX, event.clientY); else tip.hidden = true;
+});
+document.addEventListener("focusin", (event) => {
+  const target = event.target.closest("[data-tip]");
+  if (!target) { tip.hidden = true; return; }
+  const box = target.getBoundingClientRect();
+  showTip(target, box.left, box.bottom - 12);
+});
+document.addEventListener("scroll", () => { tip.hidden = true; }, true);
+addEventListener("resize", () => drawLife(parts.get(selected)));
+addEventListener("hashchange", () => { const id = partInAddress(); if (id !== null) select(id, false); });
+
+let stored = null;
+try { stored = localStorage.getItem("language"); } catch { /* fall through to the browser's language */ }
+selected = partInAddress() ?? data.initial_part;
+setLanguage(stored in TEXT ? stored : navigator.language.startsWith("tr") ? "tr" : "en");
+}
+</script>
+</body>
+</html>

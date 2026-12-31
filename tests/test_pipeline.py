@@ -6,15 +6,18 @@ fleet is generated only for the tests at the end of the file.
 
 from __future__ import annotations
 
+import json
 import random
 import re
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+import dashboard
 import life_model
 import sim
 import verify
@@ -581,3 +584,67 @@ def test_verifier_finds_the_tampered_record(
     assert "Unreliable events  1\n" in output
     assert f"PART PASSPORT  {tampered_run.tampered_part_id}" in output
     assert "RESULT  NOT INTACT" in output
+
+
+# --------------------------------------------------------------------- dashboard
+
+
+def read_page(folder: Path) -> tuple[str, dict[str, Any]]:
+    """Write a log's dashboard; return the page and the data embedded in it."""
+    assert dashboard.main([str(folder)]) == 0
+    page = (folder / "dashboard.html").read_text(encoding="utf-8")
+    block = re.search(r'<script type="application/json" id="data">(.*?)</script>', page, re.S)
+    assert block is not None
+    return page, json.loads(block[1])
+
+
+def test_dashboard_shows_what_the_verifier_found(tampered_run: sim.SimulationSummary) -> None:
+    _, data = read_page(tampered_run.database.parent)
+    assert data["intact"] is False
+    assert data["counts"]["events"] == tampered_run.event_count
+    assert data["counts"]["failed"] == 1
+    (finding,) = data["findings"]
+    assert finding["seq"] == tampered_run.tampered_ingest_seq
+    assert finding["verdicts"] == ["HASH_MISMATCH"]
+    assert data["initial_part"] == tampered_run.tampered_part_id
+    part = next(part for part in data["parts"] if part["id"] == tampered_run.tampered_part_id)
+    failed = [event["seq"] for event in part["events"] if event["state"] == "failed"]
+    assert failed == [tampered_run.tampered_ingest_seq]
+    assert part["hours"] == sum(stint["hours"] for stint in part["stints"])
+
+
+def test_dashboard_of_the_clean_fleet(clean_run: sim.SimulationSummary) -> None:
+    page, data = read_page(clean_run.database.parent)
+    assert data["intact"] is True
+    assert data["findings"] == data["failures"] == data["warnings"] == []
+    assert len(data["machines"]) == 12
+    fitted = {(part["machine"], part["position"]) for part in data["parts"] if part["machine"]}
+    assert fitted == {(m, position) for m in data["machines"] for position in data["positions"]}
+    assert not re.search(r"""(?:src|href)=|url\(|fetch\(|@import""", page), "page must stand alone"
+
+
+def test_dashboard_names_missing_and_contradicting_records(anchored: SmallLog) -> None:
+    anchored.cheat("UPDATE lifecycle_events SET machine_id = 'EX-2' WHERE ingest_seq = 1")
+    anchored.cheat("DELETE FROM lifecycle_events WHERE ingest_seq IN (3, 6)")
+    data = dashboard.collect(verify.analyse(anchored.db, anchored.ledger))
+    assert data["counts"]["missing"] == 2, "record 6 is known only from the ledger"
+    assert {finding["seq"]: finding["verdicts"] for finding in data["findings"]} == {
+        1: ["COLUMNS_DIFFER"],
+        4: ["SEQ_GAP"],
+    }
+    assert data["findings"][0]["machine"] == "EX-1", "the signed text wins"
+
+
+def test_dashboard_data_cannot_break_out_of_its_script_block() -> None:
+    attack = "</script><script>alert(1)</script><!--&\u2028\ud800"
+    page = dashboard.render({"detail": attack})
+    assert page.count("</script>") == dashboard.TEMPLATE.read_text("utf-8").count("</script>")
+    assert "alert(1)</script>" not in page
+    block = re.search(r'id="data">(.*?)</script>', page, re.S)
+    assert block is not None and json.loads(block[1]) == {"detail": attack}
+
+
+def test_dashboard_needs_a_log(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert dashboard.main([str(tmp_path)]) == 2
+    assert "run sim.py first" in capsys.readouterr().err
+    assert not list(tmp_path.iterdir())
