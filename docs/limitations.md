@@ -10,14 +10,38 @@ then the shortcuts this proof of concept takes.
 Work that nobody records leaves no trace. The opposite also happens: work is recorded but never
 done. Both produce a log that passes every integrity check.
 
-The software can only point out contradictions:
+From the technicians' records alone, the software can only point out contradictions:
 
 - a meter that runs backwards, or faster than the calendar allows
 - a part installed on two machines, or two parts in one position
 - a removal from a machine the part was not on
 
-Consistent false entries stay invisible. Finding them takes evidence from outside the log, such
-as parts invoices, telematics, photos, a second signature or a physical inspection.
+Consistent false entries stay invisible. Finding them takes evidence that does not come from the
+person who made the entry. Two kinds are built in, and each has its own limits:
+
+- **Meter readings signed by the machine** expose hours that were typed too low. They do not show
+  which part was on the machine, and a unit can be unplugged or fitted to another machine.
+- **A second person's confirmation** makes an invented rebuild stand out. It only helps if that
+  person really looked. The software checks that the names and devices differ, not that the people
+  are independent. Two people who agree to lie are believed.
+
+Work that nobody records, such as a part swapped in silence, remains invisible in every case.
+`src/attacks.py` shows which scripted cheats are noticed with and without this evidence.
+
+### What a passport leaves open
+
+A valid passport shows that its events are genuine and that none about the part is missing. It also
+leaves some things to the buyer:
+
+- **The seller's word.** Nameplate data, design life and the link between devices and keys are not
+  proven. A seller could label a tablet as a machine's own unit.
+- **The latest reading.** For a part still on a machine, hours are counted up to the last reading in
+  the file. The part index does not cover readings of the machine, so a seller could leave the newest
+  one out. The check prints the reading it used, to compare with the machine's meter.
+- **A false index.** An operator who plans ahead could leave an event out of the part index before
+  anchoring it. The passport would then pass. An audit of the whole log with `verify.py` finds this.
+- **Fleet size.** The proof reveals how many parts the operator tracks, but nothing about them.
+- **The ledger's records** must come from the ledger, not from the seller.
 
 ### Consumables and serialised parts
 
@@ -90,13 +114,16 @@ be deleted. Free text in payloads needs the same care. Nothing personal reaches 
 
 - **The ledger is a local file.** Anyone who can edit the database can edit it too. It shows the
   interface and offers no protection.
-- **The Python code talks to SQLite only.** The whole of `schema.sql`, including the PostgreSQL-only
-  triggers and constraint, was checked once by hand on PostgreSQL 19 (through PGlite) with the simulated
-  fleet loaded. The test suite does not repeat that check, and older versions have not been tried.
+- **The Python code talks to SQLite only.** For PostgreSQL, an automated job creates the whole of
+  `schema.sql`, loads the simulated fleet, and checks that the log refuses changes. Nothing else has
+  been tried there.
 - **Private keys are held in memory** and, in the simulation, derived from a seed. Real devices should
   use a hardware-backed key store.
 - **Receipts are not signed.** The device trusts the connection. A forged receipt could mark an event
   as `SYNCED` although the server never stored it.
-- **Any registered device may correct any event.** There are no roles or approvals.
+- **Any registered device may correct any event,** and confirm any event but its own. There are no
+  roles or approvals.
+- **The part index is rebuilt from the start** at every anchor and every check. A large log would need
+  to keep it.
 - **There is one server process.** `ingest_seq` is assigned without handling concurrent writers.
 - **Nested assemblies are not modelled.** A part is on a machine, not inside another part.

@@ -8,6 +8,10 @@ Two separate numbers are kept for every part:
   a fixed percentage of its previous value, never to zero. This is the "virtual age"
   idea of Kijima's general-repair models (type II).
 
+Evidence decides how wide the range is. A rebuild makes a part look younger, so it pays
+to invent one. The low end of the range therefore counts only rebuilds that a second
+person has confirmed; the nominal value and the high end count all of them.
+
 The model's percentages are placeholders, not values fitted to failure data. The output
 is a range that follows from stated assumptions, not a prediction of failure.
 
@@ -40,11 +44,14 @@ class Entry:
     event_id: str
     event_hash: str
     event_type: str
+    device_id: str
+    actor_id: str
     part_id: str | None
     machine_id: str | None
     occurred_at: datetime
     corrects_event_id: str | None
     payload: Mapping[str, Any]
+    is_measured: bool = False  # a meter reading signed by a unit in the machine itself
 
     @property
     def meter_hours(self) -> int | None:
@@ -63,16 +70,20 @@ class Timeline:
 
     ``recorded`` holds every event as written, in ingest order. ``effective`` holds the
     events that count: corrections applied, voided events left out, ordered by the time
-    the devices claimed.
+    the devices claimed. ``confirmed`` holds the ids of events that a second person
+    vouches for.
     """
 
     recorded: tuple[Entry, ...]
     effective: tuple[Entry, ...]
+    confirmed: frozenset[str]
     issues: tuple[str, ...]
 
 
-def build_timeline(events: Iterable[SignedEvent]) -> Timeline:
-    """Read events in ingest order and apply CORRECTION events to a copy.
+def build_timeline(
+    events: Iterable[SignedEvent], units: Mapping[str, str] | None = None
+) -> Timeline:
+    """Read events in ingest order and apply CORRECTION and CONFIRM events to a copy.
 
     A correction's payload has a ``reason`` and a ``replacement_payload``: an object that
     stands in for the original payload, or null to void the event. It must name the same
@@ -80,9 +91,14 @@ def build_timeline(events: Iterable[SignedEvent]) -> Timeline:
     the event and recording a new one. If an event is corrected twice, the correction
     ingested last wins.
 
+    A confirmation's payload has ``confirms_event_hash``, so it vouches for one exact text
+    and lapses if that event is corrected. It must come from another device and another
+    person than the event itself.
+
+    ``units`` maps the device id of each unit built into a machine to that machine.
     Events should already have passed signature checks.
     """
-    recorded = tuple(_to_entry(event) for event in events)
+    recorded = tuple(_to_entry(event, units or {}) for event in events)
     by_id = {entry.event_id: entry for entry in recorded}
     issues: list[str] = []
     corrections: dict[str, Entry] = {}
@@ -103,22 +119,41 @@ def build_timeline(events: Iterable[SignedEvent]) -> Timeline:
         if correction is None:
             effective.append(entry)
         elif correction.payload["replacement_payload"] is not None:
-            effective.append(replace(entry, payload=correction.payload["replacement_payload"]))
+            payload = correction.payload["replacement_payload"]
+            effective.append(replace(entry, payload=payload, is_measured=False))
     effective.sort(key=lambda entry: entry.occurred_at)  # stable: ties keep ingest order
-    return Timeline(recorded, tuple(effective), tuple(issues + _meter_issues(effective)))
+
+    by_hash = {entry.event_hash: entry for entry in recorded}
+    confirmed = set()
+    for entry in effective:
+        if entry.event_type != EventType.CONFIRM:
+            continue
+        target = by_hash.get(str(entry.payload.get("confirms_event_hash")))
+        problem = _confirmation_problem(entry, target)
+        if problem:
+            issues.append(f"{entry} ignored: {problem}")
+        elif target is not None and target.event_id not in corrections:
+            confirmed.add(target.event_id)
+    issues += _meter_issues(effective)
+    return Timeline(recorded, tuple(effective), frozenset(confirmed), tuple(issues))
 
 
-def _to_entry(event: SignedEvent) -> Entry:
+def _to_entry(event: SignedEvent, units: Mapping[str, str]) -> Entry:
     body = event.body()
     return Entry(
         event_id=body["event_id"],
         event_hash=event.event_hash,
         event_type=body["event_type"],
+        device_id=body["device_id"],
+        actor_id=body["actor_id"],
         part_id=body["part_id"],
         machine_id=body["machine_id"],
         occurred_at=datetime.fromisoformat(body["occurred_at"]),
         corrects_event_id=body["corrects_event_id"],
         payload=body["payload"],
+        is_measured=body["event_type"] == EventType.METER_READING
+        and body["machine_id"] is not None
+        and units.get(body["device_id"]) == body["machine_id"],
     )
 
 
@@ -133,6 +168,19 @@ def _correction_problem(correction: Entry, target: Entry | None) -> str | None:
     replacement = correction.payload.get("replacement_payload", "missing")
     if replacement is not None and not isinstance(replacement, dict):
         return "replacement_payload must be an object, or null to void the event"
+    return None
+
+
+def _confirmation_problem(confirmation: Entry, target: Entry | None) -> str | None:
+    """Return why a confirmation does not count, or None if it does."""
+    if target is None:
+        return "the event it confirms is not in the verified log"
+    if target.event_type in (EventType.CONFIRM, EventType.CORRECTION):
+        return "it confirms a confirmation or a correction instead of work"
+    if (confirmation.part_id, confirmation.machine_id) != (target.part_id, target.machine_id):
+        return "it names a different part or machine than the event it confirms"
+    if confirmation.device_id == target.device_id or confirmation.actor_id == target.actor_id:
+        return "the same person or device signed the event it confirms"
     return None
 
 
@@ -181,7 +229,7 @@ class Part:
 class ModelParameters:
     """Assumptions of the model. Give every changed set its own ``version``."""
 
-    version: str = "virtual-age-1.0.0"
+    version: str = "virtual-age-1.1.0"
     # Effective age left after a rebuild, as a percentage of the age before it.
     rebuild_age_percent: Mapping[str, int] = field(
         default_factory=lambda: {
@@ -213,30 +261,45 @@ DEFAULT_PARAMETERS = ModelParameters()
 
 @dataclass(frozen=True)
 class Stint:
-    """One period of a part on one machine. ``removed_at`` is None while it lasts."""
+    """One period of a part on one machine. ``removed_at`` is None while it lasts.
+
+    ``measured_hours`` is the share of ``hours`` that lies between two readings signed by
+    the machine's own unit, so that it does not rest on a typed number.
+    """
 
     machine_id: str
     position: str | None
     installed_at: datetime
     removed_at: datetime | None = None
     hours: int = 0
+    measured_hours: int = 0
 
 
 @dataclass(frozen=True)
 class PartHistory:
-    """What the log says about one part."""
+    """What the log says about one part.
+
+    ``cautious_age_hours`` is the effective age if unconfirmed rebuilds are not counted.
+    """
 
     part: Part
     status: PartStatus
     stints: tuple[Stint, ...]
     rebuild_count: int
+    confirmed_rebuild_count: int
     effective_age_hours: int
+    cautious_age_hours: int
     issues: tuple[str, ...]
 
     @property
     def cumulative_hours(self) -> int:
         """All hours ever run. Rebuilds do not reduce this."""
         return sum(stint.hours for stint in self.stints)
+
+    @property
+    def measured_hours(self) -> int:
+        """The cumulative hours that the machines measured themselves."""
+        return sum(stint.measured_hours for stint in self.stints)
 
     @property
     def current_stint(self) -> Stint | None:
@@ -255,7 +318,8 @@ def replay_part(
     status = PartStatus.IN_STOCK
     stints: list[Stint] = []
     meter: int | None = None
-    age = rebuilds = 0
+    measured_from: int | None = None
+    age = cautious_age = rebuilds = confirmed_rebuilds = 0
     issues: list[str] = []
 
     for entry in timeline.effective:
@@ -263,9 +327,16 @@ def replay_part(
         reading = entry.meter_hours
         if installed_on is not None and entry.machine_id == installed_on and reading is not None:
             ran = max(0, reading - meter) if meter is not None else 0
-            stints[-1] = replace(stints[-1], hours=stints[-1].hours + ran)
+            hours = stints[-1].hours + ran
+            measured = stints[-1].measured_hours
             age += ran
+            cautious_age += ran
             meter = reading if meter is None else max(meter, reading)
+            if entry.is_measured:
+                if measured_from is None:
+                    measured_from = reading
+                measured = min(hours, max(measured, reading - measured_from))
+            stints[-1] = replace(stints[-1], hours=hours, measured_hours=measured)
         if entry.part_id != part.part_id:
             continue
 
@@ -287,7 +358,7 @@ def replay_part(
                     installed_at=entry.occurred_at,
                 )
             )
-            status, meter = PartStatus.INSTALLED, reading
+            status, meter, measured_from = PartStatus.INSTALLED, reading, None
         elif entry.event_type == EventType.REMOVE:
             if entry.machine_id != installed_on:
                 where = installed_on or "no machine"
@@ -298,16 +369,27 @@ def replay_part(
             stints[-1] = replace(stints[-1], removed_at=entry.occurred_at)
             status = PartStatus.REMOVED
         elif entry.event_type == EventType.REBUILD:
+            percent = parameters.age_percent_after_rebuild(part.component_type)
             rebuilds += 1
-            age = _percent_rounded_up(
-                age, parameters.age_percent_after_rebuild(part.component_type)
-            )
+            age = _percent_rounded_up(age, percent)
+            if entry.event_id in timeline.confirmed:
+                confirmed_rebuilds += 1
+                cautious_age = _percent_rounded_up(cautious_age, percent)
         elif entry.event_type == EventType.RETIRE:
             if installed_on is not None:
                 stints[-1] = replace(stints[-1], removed_at=entry.occurred_at)
             status = PartStatus.RETIRED
 
-    return PartHistory(part, status, tuple(stints), rebuilds, age, tuple(issues))
+    return PartHistory(
+        part=part,
+        status=status,
+        stints=tuple(stints),
+        rebuild_count=rebuilds,
+        confirmed_rebuild_count=confirmed_rebuilds,
+        effective_age_hours=age,
+        cautious_age_hours=cautious_age,
+        issues=tuple(issues),
+    )
 
 
 def _percent_rounded_up(value: int, percent: int) -> int:
@@ -335,22 +417,25 @@ class LifeEstimate:
 def estimate_remaining_life(
     history: PartHistory, timeline: Timeline, parameters: ModelParameters = DEFAULT_PARAMETERS
 ) -> LifeEstimate:
-    """Subtract effective age from the design-life range; no bound goes below zero.
+    """Subtract age from the design-life range; no bound goes below zero.
 
-    A low bound of zero means that the weakest parts would be worn out by now. It is a
-    reason to inspect the part, not a statement that it has failed.
+    The low bound combines a weak part with the cautious age, so every unconfirmed
+    rebuild widens the range downwards. A low bound of zero means that the part could be
+    worn out by now. It is a reason to inspect it, not a statement that it has failed.
     """
     design_life = history.part.design_life_hours
     if design_life is None:
         raise ValueError(f"{history.part.part_id} has no design life to estimate from")
 
-    def remaining(percent: int) -> int:
-        return max(0, design_life * percent // 100 - history.effective_age_hours)
+    def remaining(percent: int, age: int) -> int:
+        return max(0, design_life * percent // 100 - age)
 
     return LifeEstimate(
-        remaining_low_hours=remaining(parameters.low_life_percent),
-        remaining_nominal_hours=remaining(100),
-        remaining_high_hours=remaining(parameters.high_life_percent),
+        remaining_low_hours=remaining(parameters.low_life_percent, history.cautious_age_hours),
+        remaining_nominal_hours=remaining(100, history.effective_age_hours),
+        remaining_high_hours=remaining(
+            parameters.high_life_percent, history.effective_age_hours
+        ),
         model_version=parameters.version,
         dataset_hash=_dataset_hash(history, timeline, parameters),
     )

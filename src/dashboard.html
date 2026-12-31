@@ -16,6 +16,7 @@
   --rule: light-dark(#e2e0da, #353533);
   --axis: light-dark(#c2c2c2, #4a4a4a);
   --data: light-dark(#257de0, #338ced);
+  --doubt: light-dark(#84b9f3, #1b64be);
   --track: light-dark(#cce3fd, #17395f);
   --good: #0aac23;
   --warning: #fbb315;
@@ -84,8 +85,9 @@ pre { margin: 6px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; font: 13p
 .cell .top { display: flex; justify-content: space-between; align-items: center; gap: 4px; font-size: 14px; }
 .cell .place { display: none; }
 .cell b { font-variant-numeric: tabular-nums; font-weight: 600; }
-.meter { display: block; height: 8px; border-radius: 0 4px 4px 0; background: var(--track); overflow: hidden; }
-.meter i { display: block; height: 100%; background: var(--data); border-radius: 0 4px 4px 0; }
+.meter { display: flex; gap: 2px; height: 8px; border-radius: 0 4px 4px 0; background: var(--track); overflow: hidden; }
+.meter i { flex: none; height: 100%; background: var(--data); border-radius: 0 4px 4px 0; }
+.meter i.doubt { background: var(--doubt); }
 .key { display: flex; flex-wrap: wrap; gap: 6px 22px; margin-top: 14px; }
 
 .pick { display: grid; gap: 4px; margin-top: 14px; }
@@ -101,6 +103,8 @@ svg text { fill: var(--ink-2); font: 13px system-ui, sans-serif; }
 .facts { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 20px; margin: 18px 0 0; }
 .facts dt { font-size: 14px; color: var(--ink-2); }
 .facts dd { margin: 0; font-weight: 600; }
+.facts small { display: block; font-size: 14px; font-weight: 400; color: var(--ink-2); }
+code { font: 13px/1.5 ui-monospace, Consolas, monospace; overflow-wrap: anywhere; }
 .stint { display: grid; grid-template-columns: 56px 1fr 64px; gap: 10px; align-items: center; min-height: 28px; }
 .stint .lane { position: relative; height: 14px; background: linear-gradient(var(--rule), var(--rule)) center / 100% 1px no-repeat; }
 .stint .lane i { position: absolute; inset-block: 0; background: var(--data); border-radius: 3px; min-width: 4px; }
@@ -168,7 +172,7 @@ const TEXT = {
     raw: "Full verifier output (English)",
     warnings: "Records that contradict each other",
     fleet: "Fleet", fleetHint: "How much of its design life each part has used. Choose a part to see its passport.",
-    used: "Effective age as a share of design life", inspectKey: "Inspect: the weakest parts would be worn out by now",
+    used: "Effective age as a share of design life", doubtKey: "Added if unconfirmed rebuilds are not counted", inspectKey: "Inspect: could be worn out by now",
     failedKey: "Has a failed record",
     empty: "Empty", part: "Part", all: "Part passport",
     INSTALLED: "Fitted", REMOVED: "Off the machine", IN_STOCK: "In stock", RETIRED: "Retired",
@@ -176,13 +180,17 @@ const TEXT = {
     leftOut: (list) => `Record ${list} failed verification. It is not used in the figures below.`,
     remaining: "Remaining life", retired: "None. This part is retired.", noDesign: "Not estimated: no design life on file.",
     range: (a, b) => `${a} to ${b} h`, assumed: "A range based on assumed percentages, not on failure data. Not for maintenance decisions.",
+    unconfirmed: (k) => `The low end is this low because ${k === 1 ? "one rebuild was" : `${k} rebuilds were`} never confirmed by a second person.`,
+    byMachine: (share) => `measured by the machines: ${share}`, confirmedCount: (k) => `confirmed by a second person: ${k}`, ifNot: (age) => `${age} without unconfirmed rebuilds`,
+    e_confirmed: "Confirmed",
+    share: "Share this part's history", shareHint: "This writes a file that a buyer can check without seeing the rest of the log. It covers anchored records only.",
     age: "Effective age", life: "expected life", hours: "Total hours run", rebuilds: "Rebuilds", design: "Design life",
     where: "Where it worked", now: "now", history: "Records", date: "Date", event: "Event", machine: "Machine", check: "Check",
     s_proven: "Proven", s_failed: "Failed", s_waiting: "Not in ledger yet", s_unproven: "Not proven",
     reproduce: "How this was calculated", model: "Model", dataset: "Dataset hash",
     footer: (when) => `Snapshot written ${when}. The page runs no checks itself; to check the log, run verify.py.`,
     tipLeft: "Remaining", tipAge: "Effective age", tipHours: "Total hours",
-    types: { INSTALL: "Fitted", REMOVE: "Removed", INSPECT: "Inspection", REPAIR: "Repair", REBUILD: "Rebuild", METER_READING: "Meter reading", RETIRE: "Retired", CORRECTION: "Correction" },
+    types: { INSTALL: "Fitted", REMOVE: "Removed", INSPECT: "Inspection", REPAIR: "Repair", REBUILD: "Rebuild", METER_READING: "Meter reading", RETIRE: "Retired", CORRECTION: "Correction", CONFIRM: "Confirmation" },
     names: { ENGINE: "Engine", MAIN_PUMP: "Main pump", HYDRAULIC_PUMP: "Hydraulic pump", SWING_MOTOR: "Swing motor", FINAL_DRIVE: "Final drive", FINAL_DRIVE_L: "Final drive, left", FINAL_DRIVE_R: "Final drive, right" },
     details: { OK: "OK", WORN: "Worn" },
     verdicts: {
@@ -207,7 +215,7 @@ const TEXT = {
     raw: "Doğrulayıcının tam çıktısı (İngilizce)",
     warnings: "Birbiriyle çelişen kayıtlar",
     fleet: "Filo", fleetHint: "Her parça tasarım ömrünün ne kadarını kullandı? Pasaportunu görmek için bir parça seç.",
-    used: "Etkin yaşın tasarım ömrüne oranı", inspectKey: "Muayene et: en zayıf parçalar bu yaşta aşınmış olurdu",
+    used: "Etkin yaşın tasarım ömrüne oranı", doubtKey: "Onaysız yenilemeler sayılmazsa eklenen yaş", inspectKey: "Muayene et: şimdiden aşınmış olabilir",
     failedKey: "Doğrulamadan geçmeyen kaydı var",
     empty: "Boş", part: "Parça", all: "Parça pasaportu",
     INSTALLED: "Takılı", REMOVED: "Sökülmüş", IN_STOCK: "Depoda", RETIRED: "Hurdaya ayrılmış",
@@ -215,13 +223,17 @@ const TEXT = {
     leftOut: (list) => `${list} numaralı kayıt doğrulamadan geçmedi. Aşağıdaki hesaplarda kullanılmadı.`,
     remaining: "Kalan ömür", retired: "Yok. Bu parça hurdaya ayrılmış.", noDesign: "Hesaplanmadı: tasarım ömrü kayıtlı değil.",
     range: (a, b) => `${a} – ${b} saat`, assumed: "Arıza verisine değil, varsayılan yüzdelere dayanan bir aralık. Bakım kararı için kullanma.",
+    unconfirmed: (k) => `Alt sınır bu kadar düşük, çünkü ${k} yenilemeyi ikinci bir kişi onaylamamış.`,
+    byMachine: (share) => `makinelerin ölçtüğü: ${share}`, confirmedCount: (k) => `ikinci kişinin onayladığı: ${k}`, ifNot: (age) => `onaysız yenilemeler sayılmazsa ${age}`,
+    e_confirmed: "Onaylandı",
+    share: "Bu parçanın geçmişini paylaş", shareHint: "Alıcının, kayıtların geri kalanını görmeden doğrulayabileceği bir dosya oluşturur. Yalnızca deftere işlenmiş kayıtları kapsar.",
     age: "Etkin yaş", life: "beklenen ömür", hours: "Toplam çalışma", rebuilds: "Yenileme", design: "Tasarım ömrü",
     where: "Çalıştığı makineler", now: "şimdi", history: "Kayıtlar", date: "Tarih", event: "Olay", machine: "Makine", check: "Kontrol",
     s_proven: "Kanıtlandı", s_failed: "Geçmedi", s_waiting: "Defterde değil", s_unproven: "Kanıtlanamadı",
     reproduce: "Nasıl hesaplandı", model: "Model", dataset: "Veri özeti (hash)",
     footer: (when) => `${when} tarihli görüntü. Bu sayfa kendisi kontrol yapmaz; kayıtları kontrol etmek için verify.py çalıştırılır.`,
     tipLeft: "Kalan", tipAge: "Etkin yaş", tipHours: "Toplam çalışma",
-    types: { INSTALL: "Takıldı", REMOVE: "Söküldü", INSPECT: "Muayene", REPAIR: "Onarım", REBUILD: "Yenileme", METER_READING: "Sayaç okuma", RETIRE: "Hurdaya ayrıldı", CORRECTION: "Düzeltme" },
+    types: { INSTALL: "Takıldı", REMOVE: "Söküldü", INSPECT: "Muayene", REPAIR: "Onarım", REBUILD: "Yenileme", METER_READING: "Sayaç okuma", RETIRE: "Hurdaya ayrıldı", CORRECTION: "Düzeltme", CONFIRM: "Onay" },
     names: { ENGINE: "Motor", MAIN_PUMP: "Ana pompa", HYDRAULIC_PUMP: "Hidrolik pompa", SWING_MOTOR: "Dönüş motoru", FINAL_DRIVE: "Cer redüktörü", FINAL_DRIVE_L: "Cer redüktörü, sol", FINAL_DRIVE_R: "Cer redüktörü, sağ" },
     details: { OK: "Sağlam", WORN: "Aşınmış", worn: "aşınmış", "beyond repair": "onarılamaz durumda", "shaft seal replaced": "mil keçesi değiştirildi" },
     verdicts: {
@@ -302,6 +314,11 @@ function drawProblems() {
 }
 
 /* ------------------------------------------------------------------ fleet */
+function meter(part) {
+  const width = (age) => Math.min(100, (part.design_life ? age / part.design_life : 0) * 100);
+  const [age, cautious] = [width(part.age), width(part.cautious_age)];
+  return el("span", { class: "meter" }, el("i", { style: `width:${age}%` }), cautious - age > 1 ? el("i", { class: "doubt", style: `width:calc(${cautious - age}% - 2px)` }) : null);
+}
 function drawFleet() {
   const at = new Map(data.parts.filter((part) => part.machine).map((part) => [`${part.machine}|${part.position}`, part]));
   const cell = (machine, position) => {
@@ -311,11 +328,12 @@ function drawFleet() {
     const mark = failedSeqs(part).length ? "failed" : needsInspection(part) ? "inspect" : null;
     const label = [part.id, name(position), machine, share === null ? null : percent(share), mark === "failed" ? t.failedKey : mark ? t.inspectKey : null];
     const tip = [part.id, `${t.tipAge}: ${hours(part.age)}`, `${t.tipHours}: ${hours(part.hours)}`];
+    if (part.cautious_age > part.age) tip.push(t.ifNot(hours(part.cautious_age)));
     if (part.life) tip.push(`${t.tipLeft}: ${t.range(number(part.life.low), number(part.life.high))}`);
     return el("button", { type: "button", class: "cell", "data-part": part.id, "data-tip": JSON.stringify(tip), "aria-pressed": String(part.id === selected), "aria-label": label.filter(Boolean).join(", "), onclick: () => select(part.id, true) },
       el("span", { class: "place" }, name(position)),
       el("span", { class: "top" }, el("b", {}, share === null ? "–" : percent(share)), mark ? sign(mark) : null),
-      el("span", { class: "meter" }, el("i", { style: `width:${Math.min(100, (share ?? 0) * 100)}%` })));
+      meter(part));
   };
   document.getElementById("fleet").replaceChildren(
     el("h2", {}, t.fleet),
@@ -325,6 +343,7 @@ function drawFleet() {
       data.machines.map((machine) => el("div", { class: "row" }, el("h3", {}, machine), data.positions.map((position) => cell(machine, position))))),
     el("div", { class: "key small soft" },
       el("span", { class: "state" }, el("span", { class: "meter", style: "width:36px" }, el("i", { style: "width:55%" })), t.used),
+      el("span", { class: "state" }, el("span", { class: "meter", style: "width:36px" }, el("i", { class: "doubt", style: "width:55%" })), t.doubtKey),
       el("span", { class: "state" }, sign("inspect"), t.inspectKey),
       el("span", { class: "state" }, sign("failed"), t.failedKey)));
 }
@@ -351,23 +370,27 @@ function drawPassport() {
 function passport(part) {
   const failed = failedSeqs(part);
   const place = part.machine ? t.on(part.machine, name(part.position)) : t[part.status];
-  const fact = (label, value) => el("div", {}, el("dt", {}, label), el("dd", {}, value));
+  const fact = (label, value, note) => el("div", {}, el("dt", {}, label), el("dd", {}, value, note ? el("small", {}, note) : null));
+  const unconfirmed = part.rebuilds - part.confirmed_rebuilds;
   return [
     el("p", { style: "margin-top:14px" }, el("strong", {}, name(part.type)), ` · ${place}`),
     failed.length ? el("div", { class: "alert" }, sign("failed"), el("p", {}, t.leftOut(failed.join(", ")))) : null,
     el("h3", {}, t.remaining),
     part.life ? el("p", { class: "remaining" }, t.range(number(part.life.low), number(part.life.high))) : el("p", {}, part.status === "RETIRED" ? t.retired : t.noDesign),
     part.life ? el("p", { class: "small soft" }, t.assumed) : null,
+    part.life && part.cautious_age > part.age ? el("p", { class: "small", style: "margin-top:8px" }, t.unconfirmed(unconfirmed)) : null,
     part.life ? el("div", { class: "life", id: "life" }) : null,
     el("dl", { class: "facts" },
-      fact(t.hours, hours(part.hours)), fact(t.age, hours(part.age)),
-      fact(t.rebuilds, number(part.rebuilds)), part.design_life ? fact(t.design, hours(part.design_life)) : null),
+      fact(t.hours, hours(part.hours), part.hours ? t.byMachine(percent(part.measured / part.hours)) : null),
+      fact(t.age, hours(part.age), part.cautious_age > part.age ? t.ifNot(hours(part.cautious_age)) : null),
+      fact(t.rebuilds, number(part.rebuilds), part.rebuilds ? t.confirmedCount(part.confirmed_rebuilds) : null), part.design_life ? fact(t.design, hours(part.design_life)) : null),
     part.stints.length ? el("h3", {}, t.where) : null,
     part.stints.length ? stints(part) : null,
     el("h3", {}, t.history),
     records(part),
     part.life ? el("details", {}, el("summary", { class: "small" }, t.reproduce),
       el("dl", { class: "facts", style: "grid-template-columns:1fr" }, fact(t.model, part.life.model), el("div", {}, el("dt", {}, t.dataset), el("dd", { class: "hash" }, part.life.dataset)))) : null,
+    el("details", {}, el("summary", { class: "small" }, t.share), el("p", { class: "small soft" }, t.shareHint), el("p", {}, el("code", {}, `python src/passport.py export demo ${part.id}`))),
   ];
 }
 
@@ -376,7 +399,7 @@ function drawLife(part) {
   if (!box) return;
   const [low, high] = data.life_percent.map((share) => (part.design_life * share) / 100);
   const width = box.clientWidth;
-  const end = Math.max(high, part.age) * 1.02;
+  const end = Math.max(high, part.cautious_age) * 1.02;
   const x = (value) => (value / end) * width;
   const top = 26;
   const anchor = (value) => (x(value) < 60 ? "start" : x(value) > width - 60 ? "end" : "middle");
@@ -384,6 +407,7 @@ function drawLife(part) {
   picture.append(
     svg("rect", { x: x(low), y: top, width: x(high) - x(low), height: 16, rx: 4, fill: "var(--track)" }),
     svg("path", { d: `M0 ${top}h${Math.max(0, x(part.age) - 4)}q4 0 4 4v8q0 4 -4 4H0z`, fill: "var(--data)" }),
+    ...(x(part.cautious_age) - x(part.age) > 4 ? [svg("rect", { x: x(part.age) + 2, y: top, width: x(part.cautious_age) - x(part.age) - 2, height: 16, rx: 4, fill: "var(--doubt)" })] : []),
     svg("line", { x1: 0, x2: width, y1: top + 16.5, y2: top + 16.5, stroke: "var(--axis)" }),
     svg("text", { x: Math.max(0, Math.min(x(part.age), width)), y: 16, "text-anchor": anchor(part.age) }, `${t.age} ${number(part.age)}`),
     svg("text", { x: x(high), y: top + 36, "text-anchor": "end" }, `${t.life}: ${number(low)} – ${number(high)}`));
@@ -401,7 +425,7 @@ function stints(part) {
     part.stints.map((stint) => {
       const from = place(new Date(stint.from).getTime());
       const to = stint.to ? place(new Date(stint.to).getTime()) : 100;
-      const tip = [hours(stint.hours), `${stint.machine}, ${name(stint.position)}`, `${day(stint.from)} – ${stint.to ? day(stint.to) : t.now}`];
+      const tip = [hours(stint.hours), t.byMachine(percent(stint.hours ? stint.measured / stint.hours : 0)), `${stint.machine}, ${name(stint.position)}`, `${day(stint.from)} – ${stint.to ? day(stint.to) : t.now}`];
       return el("div", { class: "stint", tabindex: "0", "data-tip": JSON.stringify(tip), "aria-label": tip.join(", ") },
         el("strong", {}, stint.machine),
         el("span", { class: "lane" }, el("i", { style: `left:${from}%;width:${Math.max(0, to - from)}%` })),
@@ -417,7 +441,8 @@ function records(part) {
       el("td", {}, day(event.at), el("small", {}, `${t.record} ${event.seq}`)),
       el("td", {}, lookup(t.types, event.type) ?? plain(event.type), detail === null ? null : el("small", {}, event.state === "failed" ? el("s", {}, detail) : detail)),
       el("td", {}, event.machine ?? "–", typeof event.meter === "number" ? el("small", {}, hours(event.meter)) : null),
-      el("td", {}, el("span", { class: "state" }, sign(event.state), t[`s_${event.state}`])));
+      el("td", {}, el("span", { class: "state" }, sign(event.state), t[`s_${event.state}`]),
+        event.confirmed ? el("small", {}, t.e_confirmed) : null));
   };
   return el("table", {},
     el("thead", {}, el("tr", {}, [t.date, t.event, t.machine, t.check].map((label) => el("th", { scope: "col" }, label)))),

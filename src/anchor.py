@@ -5,7 +5,11 @@ database and the device keys could rewrite everything consistently, or cut off t
 newest events. An anchor fixes what the log contained at a given time, outside their
 reach.
 
-Only a Merkle root and two counters leave the building: no part numbers, names or
+Each anchor carries two roots. One covers the events themselves. The other covers the
+part index, which holds one hash over all events about each part. With it, one part's
+history can be shown to be complete without showing anyone else's.
+
+Only those two roots and two counters leave the building: no part numbers, names or
 readings. An anchor says nothing about whether the events describe real work.
 """
 
@@ -20,16 +24,29 @@ from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
 
-from crypto_log import GENESIS_HASH, canonical_json, format_utc, merkle_root
+from crypto_log import GENESIS_HASH, canonical_json, format_utc, merkle_proof, merkle_root
+
+_PART_HEAD_TAG = b"equipment-genealogy/part-head/v1\x00"
+_PART_ENTRY_TAG = b"equipment-genealogy/part-entry/v1\x00"
 
 
 @dataclass(frozen=True)
 class Commitment:
-    """What is published: the Merkle root of ``leaf_count`` consecutive events."""
+    """What is published about a batch of ``leaf_count`` consecutive events.
+
+    ``merkle_root`` covers the events of this batch. ``parts_root`` is the root of the
+    part index over the whole log, up to and including this batch.
+    """
 
     first_ingest_seq: int
     leaf_count: int
     merkle_root: str
+    parts_root: str
+
+    @property
+    def last_ingest_seq(self) -> int:
+        """The last event the batch covers."""
+        return self.first_ingest_seq + self.leaf_count - 1
 
 
 @dataclass(frozen=True)
@@ -39,6 +56,43 @@ class AnchorRecord:
     commitment: Commitment
     tx_ref: str
     anchored_at: str
+
+
+class PartIndex:
+    """For every part, a running hash over the events that name it.
+
+    Whoever holds all events of one part can recompute that part's entry. If an event is
+    left out, altered or moved, the entry no longer matches the published root.
+    """
+
+    def __init__(self) -> None:
+        """Start with an empty log."""
+        self._heads: dict[str, str] = {}
+
+    def add(self, part_id: str | None, event_hash: str) -> None:
+        """Take in the next event of the log. Events that name no part are ignored."""
+        if part_id is None:
+            return
+        head = self._heads.get(part_id, GENESIS_HASH)
+        link = _PART_HEAD_TAG + bytes.fromhex(head) + bytes.fromhex(event_hash)
+        self._heads[part_id] = hashlib.sha256(link).hexdigest()
+
+    def leaf(self, part_id: str) -> bytes:
+        """Return the Merkle leaf of one part's entry."""
+        text = canonical_json([part_id, self._heads.get(part_id, GENESIS_HASH)])
+        return hashlib.sha256(_PART_ENTRY_TAG + text.encode("utf-8")).digest()
+
+    def root(self) -> str:
+        """Return the root over all entries, ordered by part id."""
+        return merkle_root(self._leaves()) if self._heads else GENESIS_HASH
+
+    def prove(self, part_id: str) -> tuple[int, int, list[str]]:
+        """Return the entry's position, the number of entries, and the Merkle proof."""
+        position = sorted(self._heads).index(part_id)
+        return position, len(self._heads), merkle_proof(self._leaves(), position)
+
+    def _leaves(self) -> list[bytes]:
+        return [self.leaf(part_id) for part_id in sorted(self._heads)]
 
 
 class LedgerError(RuntimeError):
@@ -136,23 +190,35 @@ def anchor_new_events(
             "SELECT coalesce(max(batch_id), 0), coalesce(max(last_ingest_seq), 0)"
             " FROM anchor_batches"
         ).fetchone()
-        rows = db.execute(
-            "SELECT ingest_seq, event_hash FROM lifecycle_events"
-            " WHERE ingest_seq > ? ORDER BY ingest_seq",
-            (last_covered,),
-        ).fetchall()
-        if rows:
-            root = merkle_root([bytes.fromhex(event_hash) for _, event_hash in rows])
+        index = PartIndex()  # rebuilt from the start; a large log would keep it
+        new = []
+        for ingest_seq, event_hash, part_id in db.execute(
+            "SELECT ingest_seq, event_hash, part_id FROM lifecycle_events ORDER BY ingest_seq"
+        ):
+            index.add(part_id, event_hash)
+            if ingest_seq > last_covered:
+                new.append((ingest_seq, bytes.fromhex(event_hash)))
+        if new:
+            root = merkle_root([event_hash for _, event_hash in new])
             db.execute(
                 "INSERT INTO anchor_batches (batch_id, first_ingest_seq, last_ingest_seq,"
-                " leaf_count, merkle_root, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-                (batch_id + 1, rows[0][0], rows[-1][0], len(rows), root, format_utc(now)),
+                " leaf_count, merkle_root, parts_root, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    batch_id + 1,
+                    new[0][0],
+                    new[-1][0],
+                    len(new),
+                    root,
+                    index.root(),
+                    format_utc(now),
+                ),
             )
 
     confirmed = []
     unconfirmed = db.execute(
-        "SELECT batch_id, first_ingest_seq, leaf_count, merkle_root FROM anchor_batches"
-        " WHERE ledger_tx_ref IS NULL ORDER BY batch_id"
+        "SELECT batch_id, first_ingest_seq, leaf_count, merkle_root, parts_root"
+        " FROM anchor_batches WHERE ledger_tx_ref IS NULL ORDER BY batch_id"
     ).fetchall()
     for pending_id, *commitment in unconfirmed:
         record = ledger.submit(Commitment(*commitment))

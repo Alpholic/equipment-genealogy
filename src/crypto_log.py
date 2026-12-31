@@ -71,6 +71,7 @@ class EventType(StrEnum):
     METER_READING = "METER_READING"
     RETIRE = "RETIRE"
     CORRECTION = "CORRECTION"
+    CONFIRM = "CONFIRM"
 
 
 class Verdict(StrEnum):

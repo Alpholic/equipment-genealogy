@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from crypto_log import MalformedEventError, format_utc
+from crypto_log import format_utc
 from life_model import DEFAULT_PARAMETERS, PartHistory, PartStatus, estimate_remaining_life
 from verify import Analysis, StoredEvent, analyse, differing_columns, open_log
 
@@ -84,10 +84,7 @@ def collect(analysis: Analysis) -> dict[str, Any]:
 
 def _event(item: StoredEvent, analysis: Analysis) -> dict[str, Any]:
     """Describe one event from its signed text, or from the columns if that is unreadable."""
-    try:
-        body = item.event.body()
-    except MalformedEventError:
-        body = {**item.columns, "payload": {}}
+    body = item.fields()
     payload = body["payload"]
     report = analysis.report
     if item.ingest_seq in report.faulty:
@@ -109,6 +106,7 @@ def _event(item: StoredEvent, analysis: Analysis) -> dict[str, Any]:
         "meter": payload.get("meter_hours"),
         "detail": None if detail is None else str(detail),
         "state": state,
+        "confirmed": body["event_id"] in analysis.timeline.confirmed,
     }
 
 
@@ -134,8 +132,11 @@ def _part(
         "machine": stint.machine_id if stint else None,
         "position": stint.position if stint else None,
         "hours": history.cumulative_hours,
+        "measured": history.measured_hours,
         "age": history.effective_age_hours,
+        "cautious_age": history.cautious_age_hours,
         "rebuilds": history.rebuild_count,
+        "confirmed_rebuilds": history.confirmed_rebuild_count,
         "design_life": part.design_life_hours,
         "life": life,
         "stints": [
@@ -145,6 +146,7 @@ def _part(
                 "from": format_utc(past.installed_at),
                 "to": format_utc(past.removed_at) if past.removed_at else None,
                 "hours": past.hours,
+                "measured": past.measured_hours,
             }
             for past in history.stints
         ],

@@ -4,8 +4,10 @@ Every machine, part number, design life and reading here is invented. The data
 exercises the pipeline; it says nothing about real components.
 
 Four field tablets (three machines each) and one workshop tablet sign events into
-their own offline queues and upload whenever they happen to have a network. Two things
-go wrong on purpose:
+their own offline queues and upload whenever they happen to have a network. Two more
+sources do not depend on them: nine of the machines have a unit that signs its own hour
+meter, and an inspector confirms some of the workshop's rebuilds. Two things go wrong on
+purpose:
 
 * One upload arrives with its last two events swapped. The server answers SEQ_GAP to
   the early one and accepts it on the next upload, so the stored log ends up correct.
@@ -63,6 +65,8 @@ VISIT_INTERVAL = timedelta(weeks=2)
 VISIT_SLOT = timedelta(hours=4)  # longer than any visit, so a tablet's visits never overlap
 START = datetime(2023, 1, 2, 7, 0, tzinfo=timezone.utc)
 SERVICE_INTERVAL_HOURS = 500
+UNIT_INTERVAL = 2  # machine units report on every second visit
+CONFIRMED_REBUILD_SHARE = 0.85
 
 # mount position -> (component type, part number, design life in hours)
 COMPONENTS = {
@@ -98,13 +102,20 @@ class Server:
     def __init__(self, db: sqlite3.Connection) -> None:
         self.db = db
 
-    def register_device(self, device_id: str, public_key: Ed25519PublicKey, at: datetime) -> None:
-        """Put a device's public key on file."""
+    def register_device(
+        self,
+        device_id: str,
+        public_key: Ed25519PublicKey,
+        at: datetime,
+        machine_id: str | None = None,
+    ) -> None:
+        """Put a device's public key on file. A unit built into a machine names it."""
+        key = (key_id_for(public_key), device_id, machine_id, public_key_hex(public_key))
         with self.db:
             self.db.execute(
-                "INSERT INTO device_keys (key_id, device_id, public_key, registered_at)"
-                " VALUES (?, ?, ?, ?)",
-                (key_id_for(public_key), device_id, public_key_hex(public_key), format_utc(at)),
+                "INSERT INTO device_keys (key_id, device_id, machine_id, public_key,"
+                " registered_at) VALUES (?, ?, ?, ?, ?)",
+                (*key, format_utc(at)),
             )
 
     def receive(self, batch_text: str, received_at: datetime) -> dict[str, str]:
@@ -206,7 +217,7 @@ class Server:
 
 @dataclass
 class Device:
-    """A tablet: a signing key, an offline queue and a clock that is slightly off."""
+    """A tablet or unit: a signing key, an offline queue and a clock that is slightly off."""
 
     device_id: str
     actor_id: str
@@ -247,6 +258,7 @@ class Machine:
 
     machine_id: str
     tablet: Device
+    unit: Device | None = None
     meter: int = 0
     next_service_at: int = SERVICE_INTERVAL_HOURS
     fitted: dict[str, FittedPart] = field(default_factory=dict)
@@ -273,6 +285,8 @@ class _Fleet:
         self.server = server
         # Seeded, predictable keys are fine for invented data and nothing else.
         self.rng = random.Random(seed)
+        # Separate, so that evidence can be added or removed without changing the story.
+        self.evidence_rng = random.Random(f"witness {seed}")
         self.serials: Counter[str] = Counter()
         self.spares: list[FittedPart] = []
         self.in_workshop: list[FittedPart] = []
@@ -284,6 +298,7 @@ class _Fleet:
             self._new_device(f"TAB-{n}", f"tech-{n}") for n in range(1, tablet_count + 1)
         ]
         self.workshop = self._new_device("SHOP-1", "tech-shop")
+        self.inspector = self._new_device("QA-1", "inspector-1", self.evidence_rng)
         self.machines = [self._new_machine(number) for number in range(1, MACHINE_COUNT + 1)]
         with server.db:
             server.db.execute(
@@ -294,13 +309,19 @@ class _Fleet:
 
     # ------------------------------------------------------------------ registration
 
-    def _new_device(self, device_id: str, actor_id: str) -> Device:
-        key = Ed25519PrivateKey.from_private_bytes(self.rng.randbytes(32))
-        self.server.register_device(device_id, key.public_key(), START)
-        clock_error = timedelta(seconds=self.rng.randint(-120, 120))
-        return Device(
-            device_id, actor_id, key, OfflineQueue(":memory:", device_id), clock_error, self.rng
-        )
+    def _new_device(
+        self,
+        device_id: str,
+        actor_id: str,
+        rng: random.Random | None = None,
+        machine_id: str | None = None,
+    ) -> Device:
+        rng = rng or self.rng
+        key = Ed25519PrivateKey.from_private_bytes(rng.randbytes(32))
+        self.server.register_device(device_id, key.public_key(), START, machine_id)
+        clock_error = timedelta(seconds=rng.randint(-120, 120))
+        queue = OfflineQueue(":memory:", device_id)
+        return Device(device_id, actor_id, key, queue, clock_error, rng)
 
     def _new_machine(self, number: int) -> Machine:
         machine = Machine(f"EX-{number:02d}", self.tablets[(number - 1) // MACHINES_PER_TABLET])
@@ -309,6 +330,12 @@ class _Fleet:
                 "INSERT INTO machines VALUES (?, 'Example Heavy', 'XH-350', ?, ?)",
                 (machine.machine_id, f"XH350-{number:05d}", format_utc(START)),
             )
+        if number % 4 != 0:
+            unit_id = f"UNIT-{machine.machine_id}"
+            machine.unit = self._new_device(
+                unit_id, unit_id, self.evidence_rng, machine.machine_id
+            )
+            self._report_meter(machine, START + timedelta(minutes=10 * number + 9))
         for minute, position in enumerate(COMPONENTS):
             part = self._new_part(position)
             self._install(machine, position, part, START + timedelta(minutes=10 * number + minute))
@@ -395,6 +422,21 @@ class _Fleet:
                 },
             )
 
+    def _report_meter(self, machine: Machine, at: datetime) -> None:
+        """Let the machine's own unit sign the hour meter, if it has one."""
+        if machine.unit is not None:
+            machine.unit.record(
+                at,
+                EventType.METER_READING,
+                machine_id=machine.machine_id,
+                payload={"meter_hours": machine.meter},
+            )
+
+    def report_meters(self, day: datetime) -> None:
+        """Let every unit report once the day's work on the machines is done."""
+        for machine in self.machines:
+            self._report_meter(machine, day + MACHINES_PER_TABLET * VISIT_SLOT)
+
     def _is_worn(self, part: FittedPart) -> bool:
         return part.hours_since_overhaul >= part.wears_out_at
 
@@ -438,12 +480,19 @@ class _Fleet:
                     payload={"reason": "beyond repair"},
                 )
                 continue
-            self.workshop.record(
+            rebuild = self.workshop.record(
                 done_at,
                 EventType.REBUILD,
                 part_id=part.part_id,
                 payload={"work_order": f"WO-{self.rng.randint(10_000, 99_999)}"},
             )
+            if self.evidence_rng.random() < CONFIRMED_REBUILD_SHARE:
+                self.inspector.record(
+                    done_at + timedelta(minutes=20),
+                    EventType.CONFIRM,
+                    part_id=part.part_id,
+                    payload={"confirms_event_hash": rebuild.event_hash},
+                )
             part.wears_out_at = part.wears_out_at * self.rng.randint(50, 80) // 100
             part.hours_since_overhaul = 0
             self.spares.append(part)
@@ -511,19 +560,23 @@ def run_simulation(out_dir: str | Path, seed: int = 7, tamper: bool = True) -> S
     ledger = MockLedgerAnchor(ledger_file, clock=lambda: now)
     fleet = _Fleet(Server(db), seed)
     batch_count = 0
+    units = [machine.unit for machine in fleet.machines if machine.unit is not None]
     for visit_number in range(1, VISIT_COUNT + 1):
         day = START + visit_number * VISIT_INTERVAL
         fleet.work_in_shop(day)
         for number, machine in enumerate(fleet.machines):
             mistype = visit_number == 30 and machine.machine_id == "EX-05"
             fleet.visit(machine, day + number % MACHINES_PER_TABLET * VISIT_SLOT, mistype)
+        if visit_number % UNIT_INTERVAL == 0:
+            fleet.report_meters(day)
 
         now = day + timedelta(hours=13)
         is_last = visit_number == VISIT_COUNT
         for tablet in fleet.tablets:
             if is_last or fleet.rng.random() < 0.6:  # otherwise out of coverage today
                 fleet.sync(tablet, now, may_swap=visit_number > 10)
-        fleet.sync(fleet.workshop, now)
+        for device in (fleet.workshop, fleet.inspector, *units):
+            fleet.sync(device, now)
         if visit_number % 2 == 0 and not is_last:
             batch_count += len(anchor_new_events(db, ledger, now))
 

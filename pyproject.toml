@@ -2,8 +2,8 @@
 
 [project]
 name = "equipment-genealogy"
-version = "0.1.0"
-description = "Reference PoC: component genealogy, offline-signed maintenance log, remaining-life range"
+version = "0.2.0"
+description = "Reference PoC: signed maintenance log, evidence levels and checkable part passports"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"

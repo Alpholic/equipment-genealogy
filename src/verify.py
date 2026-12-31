@@ -26,7 +26,7 @@ from typing import Any
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
-from anchor import AnchorRecord, LedgerAnchor, LedgerError, MockLedgerAnchor
+from anchor import AnchorRecord, Commitment, LedgerAnchor, LedgerError, MockLedgerAnchor, PartIndex
 from crypto_log import (
     INDEXED_FIELDS,
     EventType,
@@ -55,7 +55,7 @@ DATABASE_FILE = "server.db"
 LEDGER_FILE = "ledger.jsonl"
 CLOCK_TOLERANCE = timedelta(minutes=5)
 
-_EXPLANATIONS = {
+EXPLANATIONS = {
     Verdict.MALFORMED: "the stored text is not a valid event",
     Verdict.HASH_MISMATCH: "the text was changed after it was signed",
     Verdict.UNKNOWN_KEY: "no key on file for this device and key id",
@@ -86,6 +86,13 @@ class StoredEvent:
     event: SignedEvent
     received_at: datetime
     columns: dict[str, Any]
+
+    def fields(self) -> dict[str, Any]:
+        """Return the signed fields, or the unsigned columns if the text is unreadable."""
+        try:
+            return self.event.body()
+        except MalformedEventError:
+            return {**self.columns, "payload": {}}
 
 
 def load_events(db: sqlite3.Connection) -> list[StoredEvent]:
@@ -159,7 +166,7 @@ def check_integrity(
         if finding.verdict in _CONTENT_FAULTS:
             report.faulty.add(item.ingest_seq)
         report.failures.append(
-            f"{_describe(item)}: {finding.verdict}, {_EXPLANATIONS[finding.verdict]}"
+            f"{_describe(item)}: {finding.verdict}, {EXPLANATIONS[finding.verdict]}"
         )
     _check_columns(stored, report)
     _check_numbering(stored, report)
@@ -226,6 +233,28 @@ def _check_numbering(stored: Sequence[StoredEvent], report: IntegrityReport) -> 
         expected = item.ingest_seq + 1
 
 
+def _check_part_index(by_seq: dict[int, StoredEvent], report: IntegrityReport) -> None:
+    """Rebuild the part index from the events and compare it with every published one.
+
+    The index grows from batch to batch, so it stops at the first batch whose events
+    are not the anchored ones. That batch has been reported already.
+    """
+    index = PartIndex()
+    for batch in report.batches:
+        commitment = batch.record.commitment
+        if not batch.root_matches:
+            return
+        for seq in range(commitment.first_ingest_seq, commitment.last_ingest_seq + 1):
+            item = by_seq[seq]
+            index.add(item.fields()["part_id"], item.event.event_hash)
+        if index.root() != commitment.parts_root:
+            report.failures.append(
+                f"anchored batch, records {commitment.first_ingest_seq} to"
+                f" {commitment.last_ingest_seq}: its part index does not match its events"
+            )
+            return
+
+
 def _check_anchors(
     db: sqlite3.Connection,
     stored: Sequence[StoredEvent],
@@ -233,7 +262,7 @@ def _check_anchors(
     report: IntegrityReport,
 ) -> None:
     """Compare the log with what the ledger says was in it."""
-    by_seq = {item.ingest_seq: item.event for item in stored}
+    by_seq = {item.ingest_seq: item for item in stored}
     report.unanchored = set(by_seq)
     try:
         records = ledger.records()
@@ -244,7 +273,7 @@ def _check_anchors(
     for record in records:
         batch = _check_batch(by_seq, record)
         commitment = record.commitment
-        last = commitment.first_ingest_seq + commitment.leaf_count - 1
+        last = commitment.last_ingest_seq
         report.batches.append(batch)
         report.proven |= batch.proven
         report.unanchored -= set(range(commitment.first_ingest_seq, last + 1))
@@ -258,25 +287,22 @@ def _check_anchors(
             report.failures.append(
                 f"anchored batch, records {commitment.first_ingest_seq} to {last}: {reason}"
             )
+    _check_part_index(by_seq, report)
 
     # The ledger is the authority. The batch table only has to agree with it.
     published = {record.tx_ref: record.commitment for record in records}
-    for batch_id, first_seq, leaf_count, root, tx_ref in db.execute(
-        "SELECT batch_id, first_ingest_seq, leaf_count, merkle_root, ledger_tx_ref"
+    for batch_id, tx_ref, *stored_commitment in db.execute(
+        "SELECT batch_id, ledger_tx_ref, first_ingest_seq, leaf_count, merkle_root, parts_root"
         " FROM anchor_batches WHERE ledger_tx_ref IS NOT NULL"
     ):
         commitment = published.get(tx_ref)
         if commitment is None:
             report.failures.append(f"batch {batch_id} claims an anchor the ledger does not have")
-        elif (first_seq, leaf_count, root) != (
-            commitment.first_ingest_seq,
-            commitment.leaf_count,
-            commitment.merkle_root,
-        ):
+        elif Commitment(*stored_commitment) != commitment:
             report.failures.append(f"batch {batch_id} differs from its ledger record")
 
 
-def _check_batch(by_seq: dict[int, SignedEvent], record: AnchorRecord) -> BatchCheck:
+def _check_batch(by_seq: dict[int, StoredEvent], record: AnchorRecord) -> BatchCheck:
     """Prove each event of one batch against the root held by the ledger.
 
     The tree is built from the stored hashes, but each proof starts from a hash freshly
@@ -285,8 +311,7 @@ def _check_batch(by_seq: dict[int, SignedEvent], record: AnchorRecord) -> BatchC
     """
     commitment = record.commitment
     first, count = commitment.first_ingest_seq, commitment.leaf_count
-    events = [by_seq.get(seq) for seq in range(first, first + count)]
-    present = [event for event in events if event is not None]
+    present = [by_seq[seq].event for seq in range(first, first + count) if seq in by_seq]
     if len(present) < count:
         return BatchCheck(record, frozenset(), count - len(present), root_matches=False)
     try:
@@ -317,6 +342,13 @@ def load_parts(db: sqlite3.Connection) -> list[Part]:
         " WHERE tracking_mode = 'SERIALIZED' ORDER BY part_id"
     )
     return [Part(*row) for row in rows]
+
+
+def load_units(db: sqlite3.Connection) -> dict[str, str]:
+    """Return the devices that are built into a machine, with that machine."""
+    return dict(
+        db.execute("SELECT device_id, machine_id FROM device_keys WHERE machine_id IS NOT NULL")
+    )
 
 
 def find_contradictions(
@@ -380,6 +412,7 @@ class Analysis:
 
     stored: list[StoredEvent]
     report: IntegrityReport
+    units: dict[str, str]  # devices built into a machine, with that machine
     timeline: Timeline
     histories: dict[str, PartHistory]
     warnings: list[str]
@@ -409,10 +442,11 @@ def analyse(db: sqlite3.Connection, ledger: LedgerAnchor) -> Analysis:
     stored = load_events(db)
     report = check_integrity(db, stored, ledger)
     trusted = [item for item in stored if item.ingest_seq not in report.faulty]
-    timeline = build_timeline(item.event for item in trusted)
+    units = load_units(db)
+    timeline = build_timeline((item.event for item in trusted), units)
     histories = {part.part_id: replay_part(part, timeline) for part in load_parts(db)}
     warnings = find_contradictions(db, trusted, timeline, histories.values())
-    return Analysis(stored, report, timeline, histories, warnings)
+    return Analysis(stored, report, units, timeline, histories, warnings)
 
 
 def print_integrity(stored: Sequence[StoredEvent], report: IntegrityReport) -> None:
@@ -459,7 +493,7 @@ def print_passport(
     marking = f"serial {serial_no}" if mode == "SERIALIZED" else f"lot {lot_no}"
     print(f"  Identity           {component_type}, {maker} {part_number}, {marking}")
     if mode == "SERIALIZED":
-        _print_serialized(histories[part_id], timeline)
+        print_history(histories[part_id], timeline)
     else:
         machines = sorted(
             {
@@ -482,7 +516,8 @@ def print_passport(
         print(f"  FAIL  record {numbers} failed verification and is left out of this passport")
 
 
-def _print_serialized(history: PartHistory, timeline: Timeline) -> None:
+def print_history(history: PartHistory, timeline: Timeline) -> None:
+    """Print where a serialised part has been, its age and its remaining life."""
     stint = history.current_stint
     place = f" on {stint.machine_id} at {stint.position}" if stint else ""
     print(f"  Status             {history.status}{place}")
@@ -491,9 +526,17 @@ def _print_serialized(history: PartHistory, timeline: Timeline) -> None:
         until = f"{past.removed_at:%Y-%m-%d}" if past.removed_at else "now"
         period = f"{past.installed_at:%Y-%m-%d} to {until}"
         print(f"  {label:<17}  {past.machine_id} {past.position}, {period}, {past.hours} h")
-    print(f"  Cumulative hours   {history.cumulative_hours} h (a rebuild never resets this)")
-    print(f"  Rebuilds           {history.rebuild_count}")
+    total, measured = history.cumulative_hours, history.measured_hours
+    share = 100 * measured // total if total else 0
+    print(f"  Cumulative hours   {total} h (a rebuild never resets this)")
+    print(f"                     {measured} h ({share}%) measured by the machines themselves")
+    print(
+        f"  Rebuilds           {history.rebuild_count},"
+        f" of which {history.confirmed_rebuild_count} confirmed by a second person"
+    )
     print(f"  Effective age      {history.effective_age_hours} h")
+    if history.cautious_age_hours != history.effective_age_hours:
+        print(f"                     {history.cautious_age_hours} h without unconfirmed rebuilds")
     if history.part.design_life_hours is None:
         print("  Remaining life     not estimated: no design life on file")
         return

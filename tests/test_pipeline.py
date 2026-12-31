@@ -10,6 +10,7 @@ import json
 import random
 import re
 import sqlite3
+from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -17,11 +18,14 @@ from typing import Any
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+import anchor
+import attacks
 import dashboard
 import life_model
+import passport
 import sim
 import verify
-from anchor import LedgerError, MockLedgerAnchor, anchor_new_events
+from anchor import LedgerError, MockLedgerAnchor, PartIndex, anchor_new_events
 from crypto_log import (
     ChainHead,
     EventType,
@@ -34,7 +38,6 @@ from crypto_log import (
     key_id_for,
     merkle_proof,
     merkle_root,
-    public_key_hex,
     sign_event,
     verify_event,
     verify_merkle_proof,
@@ -51,6 +54,7 @@ class SmallLog:
 
     def __init__(self, folder: Path) -> None:
         self.now = START
+        self.rng = random.Random(2)
         self.db = sim.open_database(":memory:")
         self.server = sim.Server(self.db)
         self.ledger = MockLedgerAnchor(folder / "ledger.jsonl", clock=lambda: self.now)
@@ -103,15 +107,34 @@ class SmallLog:
             payload=payload,
         )
 
+    def add_device(self, device_id: str, actor: str, machine: str | None = None) -> sim.Device:
+        """Register another device. One that names a machine is a unit built into it."""
+        key = Ed25519PrivateKey.from_private_bytes(self.rng.randbytes(32))
+        self.server.register_device(device_id, key.public_key(), START, machine)
+        queue = OfflineQueue(":memory:", device_id)
+        return sim.Device(device_id, actor, key, queue, timedelta(0), self.rng)
+
+    def confirm(self, target: SignedEvent, by: sim.Device) -> SignedEvent:
+        """Let another device vouch for an event."""
+        body = target.body()
+        return by.record(
+            self.now,
+            EventType.CONFIRM,
+            part_id=body["part_id"],
+            machine_id=body["machine_id"],
+            payload={"confirms_event_hash": target.event_hash},
+        )
+
     def read_meter(self, meter: int, machine: str = "EX-1", days: int = 30) -> SignedEvent:
         return self.record(EventType.METER_READING, meter, machine, part=None, days=days)
 
-    def sync(self) -> list[str]:
-        """Upload one batch and return the server's verdicts in order."""
-        batch = self.tablet.queue.export_batch()
+    def sync(self, device: sim.Device | None = None) -> list[str]:
+        """Upload one batch, from the tablet by default; return the verdicts in order."""
+        device = device or self.tablet
+        batch = device.queue.export_batch()
         assert batch is not None
         receipt = self.server.receive(batch, self.now)
-        self.tablet.queue.apply_receipt(receipt)
+        device.queue.apply_receipt(receipt)
         return list(receipt.values())
 
     def anchor(self) -> None:
@@ -132,7 +155,7 @@ class SmallLog:
         self.db.commit()
 
     def history(self, parameters: ModelParameters | None = None) -> life_model.PartHistory:
-        timeline = build_timeline(self.stored())
+        timeline = build_timeline(self.stored(), verify.load_units(self.db))
         return replay_part(PUMP, timeline, parameters or ModelParameters())
 
 
@@ -245,39 +268,9 @@ def test_recomputing_the_hash_does_not_help(anchored: SmallLog) -> None:
 def test_only_the_ledger_exposes_a_fully_resigned_log(anchored: SmallLog) -> None:
     """An owner who swaps the device key and re-signs everything fools the hash chain."""
     forger = Ed25519PrivateKey.from_private_bytes(b"\x02" * 32)
+    anchored.cheat("PRAGMA foreign_keys = OFF")  # any statement: it opens the log to changes
+    attacks.forge_chain(anchored.db, "TAB-1", forger)
     forger_id = key_id_for(forger.public_key())
-    anchored.cheat(
-        "INSERT INTO device_keys (key_id, device_id, public_key) VALUES (?, 'TAB-1', ?)",
-        (forger_id, public_key_hex(forger.public_key())),
-    )
-    head = ChainHead("TAB-1")
-    for seq, original in enumerate(anchored.stored(), 1):
-        body = original.body()
-        payload = body["payload"] | ({"result": "OK"} if "result" in body["payload"] else {})
-        event, new_head = sign_event(
-            forger,
-            head,
-            event_type=EventType(body["event_type"]),
-            occurred_at=datetime.fromisoformat(body["occurred_at"]),
-            actor_id=body["actor_id"],
-            part_id=body["part_id"],
-            machine_id=body["machine_id"],
-            payload=payload,
-            event_id=body["event_id"],
-        )
-        anchored.cheat(
-            "UPDATE lifecycle_events SET canonical_body = ?, event_hash = ?, signature = ?,"
-            " key_id = ?, prev_hash = ? WHERE ingest_seq = ?",
-            (
-                event.canonical_body,
-                event.event_hash,
-                event.signature,
-                forger_id,
-                head.event_hash,
-                seq,
-            ),
-        )
-        head = new_head
 
     assert audit_log(anchored.stored(), {("TAB-1", forger_id): forger.public_key()}) == []
     report = anchored.check()
@@ -441,6 +434,7 @@ def test_rebuild_lowers_effective_age_but_never_to_zero(log: SmallLog) -> None:
     history = log.history()
     assert history.cumulative_hours == 4001  # the rebuild changed nothing here
     assert history.rebuild_count == 1
+    assert history.confirmed_rebuild_count == 0
     assert history.effective_age_hours == 1801  # 45% of 4001, rounded up
 
     estimate = life_model.estimate_remaining_life(history, build_timeline(log.stored()))
@@ -448,7 +442,7 @@ def test_rebuild_lowers_effective_age_but_never_to_zero(log: SmallLog) -> None:
         estimate.remaining_low_hours,
         estimate.remaining_nominal_hours,
         estimate.remaining_high_hours,
-    ) == (7000 - 1801, 10_000 - 1801, 12_500 - 1801)
+    ) == (7000 - 4001, 10_000 - 1801, 12_500 - 1801), "the low end ignores the rebuild"
 
 
 def test_a_rebuild_cannot_be_configured_as_good_as_new() -> None:
@@ -525,6 +519,76 @@ def test_contradictions_are_reported(log: SmallLog) -> None:
     assert "fitted to EX-2 while still on EX-1" in issues
 
 
+def rebuilt_pump(log: SmallLog) -> SignedEvent:
+    """Run the pump for 4000 hours, rebuild it, and return the rebuild."""
+    log.record(EventType.INSTALL, 0)
+    log.record(EventType.REMOVE, 4000, days=300)
+    rebuild = log.record(EventType.REBUILD, machine=None, work_order="WO-1")
+    log.sync()
+    return rebuild
+
+
+def test_confirming_a_rebuild_narrows_the_range(log: SmallLog) -> None:
+    rebuild = rebuilt_pump(log)
+    before = log.history()
+    assert (before.effective_age_hours, before.cautious_age_hours) == (1800, 4000)
+    inspector = log.add_device("QA-1", "inspector")
+    log.confirm(rebuild, by=inspector)
+    log.sync(inspector)
+    after = log.history()
+    assert after.confirmed_rebuild_count == 1
+    assert (after.effective_age_hours, after.cautious_age_hours) == (1800, 1800)
+
+
+@pytest.mark.parametrize(
+    ("device_id", "actor"), [("TAB-1", "someone else"), ("TAB-2", "tech-1")]
+)
+def test_nobody_can_confirm_their_own_work(log: SmallLog, device_id: str, actor: str) -> None:
+    rebuild = rebuilt_pump(log)
+    device = log.tablet if device_id == "TAB-1" else log.add_device(device_id, actor)
+    device.actor_id = actor
+    log.confirm(rebuild, by=device)
+    log.sync(device)
+    assert log.history().confirmed_rebuild_count == 0
+    assert "same person or device" in build_timeline(log.stored()).issues[0]
+
+
+def test_a_confirmation_covers_one_exact_text(log: SmallLog) -> None:
+    rebuild = rebuilt_pump(log)
+    inspector = log.add_device("QA-1", "inspector")
+    log.confirm(rebuild, by=inspector)
+    log.sync(inspector)
+    log.record(
+        EventType.CORRECTION,
+        machine=None,
+        corrects=rebuild,
+        reason="wrong work order",
+        replacement_payload={"work_order": "WO-2"},
+    )
+    log.sync()
+    history = log.history()
+    assert (history.rebuild_count, history.confirmed_rebuild_count) == (1, 0)
+
+
+def test_only_the_machine_itself_measures_hours(log: SmallLog) -> None:
+    unit = log.add_device("UNIT-1", "unit", machine="EX-1")
+    stranger = log.add_device("UNIT-2", "unit", machine="EX-2")
+    log.record(EventType.INSTALL, 0)
+    log.sync()
+    for device, meter in ((unit, 100), (stranger, 200), (unit, 400), (stranger, 500)):
+        log.now += timedelta(days=30)
+        device.record(
+            log.now,
+            EventType.METER_READING,
+            machine_id="EX-1",
+            payload={"meter_hours": meter},
+        )
+        log.sync(device)
+    history = log.history()
+    assert history.cumulative_hours == 500
+    assert history.measured_hours == 300, "from 100 h to 400 h, by the unit in EX-1"
+
+
 def test_a_signed_lie_passes_every_check(log: SmallLog) -> None:
     """Integrity is not truth: this inspection never happened, and nothing can tell."""
     log.record(EventType.INSTALL, 0)
@@ -584,6 +648,147 @@ def test_verifier_finds_the_tampered_record(
     assert "Unreliable events  1\n" in output
     assert f"PART PASSPORT  {tampered_run.tampered_part_id}" in output
     assert "RESULT  NOT INTACT" in output
+
+
+# ---------------------------------------------------------------------- passport
+
+
+def test_verifier_catches_a_part_index_that_leaves_an_event_out(
+    log: SmallLog, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The one lie a passport cannot expose by itself: the index was false from the start."""
+    log.record(EventType.INSTALL, 0)
+    hidden = log.record(EventType.INSPECT, 300, result="WORN")
+
+    class CrookedIndex(PartIndex):
+        def add(self, part_id: str | None, event_hash: str) -> None:
+            if event_hash != hidden.event_hash:
+                super().add(part_id, event_hash)
+
+    log.sync()
+    with monkeypatch.context() as patch:
+        patch.setattr(anchor, "PartIndex", CrookedIndex)
+        log.anchor()
+    assert log.check().failures == [
+        "anchored batch, records 1 to 2: its part index does not match its events"
+    ]
+
+
+@pytest.fixture(scope="module")
+def clean_log(clean_run: sim.SimulationSummary) -> Iterator[tuple[sqlite3.Connection, Any]]:
+    """The untampered fleet, opened the way the command-line tools do it."""
+    db, ledger = verify.open_log(clean_run.database.parent)
+    yield db, ledger
+    db.close()
+
+
+def test_passport_tells_the_same_story_as_the_whole_log(clean_log: tuple) -> None:
+    db, ledger = clean_log
+    covered = ledger.records()[-1].commitment.last_ingest_seq
+    stored = [item.event for item in verify.load_events(db) if item.ingest_seq <= covered]
+    timeline = build_timeline(stored, verify.load_units(db))
+    parts = {part.part_id: part for part in verify.load_parts(db)}
+    for part_id in ("HP-210-0001", "FD-330-0005", "EN-400-0006"):
+        text = passport.export_passport(db, ledger, part_id)
+        check = passport.check_passport(text, ledger)
+        assert check.is_valid
+        assert check.history == replay_part(parts[part_id], timeline)
+        assert check.event_count < 40, "a passport must not carry the whole log"
+
+
+def test_no_passport_for_a_part_with_a_tampered_record(
+    tampered_run: sim.SimulationSummary, capsys: pytest.CaptureFixture[str]
+) -> None:
+    folder = tampered_run.database.parent
+    assert passport.main(["export", str(folder), str(tampered_run.tampered_part_id)]) == 2
+    error = capsys.readouterr().err
+    assert f"record {tampered_run.tampered_ingest_seq} cannot be proven" in error
+    assert not list(folder.glob("*.passport.json"))
+
+
+def test_no_passport_if_it_would_tell_another_story(log: SmallLog) -> None:
+    """A replaced hour meter: the log counts 1000 h, the part's own events only 900 h."""
+    log.record(EventType.INSTALL, 0)
+    for meter in (1000, 300):
+        log.read_meter(meter)
+    log.record(EventType.REMOVE, 900)
+    log.sync()
+    log.anchor()
+    assert log.history().cumulative_hours == 1000
+    with pytest.raises(passport.PassportError, match="contradicts itself"):
+        passport.export_passport(log.db, log.ledger, "PUMP-1")
+
+
+def test_passport_from_the_command_line(
+    clean_run: sim.SimulationSummary, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out, ledger = tmp_path / "pump.json", tmp_path / "ledger.jsonl"
+    folder = str(clean_run.database.parent)
+    assert passport.main(["export", folder, "HP-210-0001", "--out", str(out)]) == 0
+    lines = clean_run.ledger.read_text("utf-8").splitlines(keepends=True)
+
+    ledger.write_text("".join(lines), encoding="utf-8")
+    assert passport.main(["check", str(out), "--ledger", str(ledger)]) == 0
+    assert "RESULT  VALID" in capsys.readouterr().out
+
+    ledger.write_text("".join(lines[:-1]), encoding="utf-8")  # an anchor nobody published
+    assert passport.main(["check", str(out), "--ledger", str(ledger)]) == 1
+    output = capsys.readouterr().out
+    assert "NOT VALID" in output
+    assert "HISTORY" not in output, "an unreliable history must not be shown"
+
+
+def test_damaged_passports_are_refused_without_crashing(clean_log: tuple) -> None:
+    db, ledger = clean_log
+    good = passport.export_passport(db, ledger, "HP-210-0001")
+    rng = random.Random(3)
+    values = (None, True, -1, 2**60, 1.5, "", "x", "\ud800", [], {}, [1], "00" * 32)
+
+    def damage(node: Any) -> None:
+        """Replace or delete one random field somewhere below ``node``."""
+        while True:
+            key = rng.choice(list(node) if isinstance(node, dict) else range(len(node)))
+            if isinstance(node[key], (dict, list)) and node[key] and rng.random() < 0.8:
+                node = node[key]
+            elif rng.random() < 0.2:
+                del node[key]
+                return
+            else:
+                node[key] = rng.choice(values)
+                return
+
+    for _ in range(150):
+        data = json.loads(good)
+        damage(data)
+        try:
+            check = passport.check_passport(json.dumps(data), ledger)
+        except passport.PassportError:
+            continue
+        changed = {name for name in data if data[name] != json.loads(good)[name]}
+        # Nameplate, keys that are not used and the position are the seller's word.
+        assert not check.is_valid or changed <= {"part", "keys", "index"}
+    repeated = json.loads(good)
+    repeated["events"].append(repeated["events"][-1])
+    for text in ("", "[]", "{}", "null", "[" * 100_000, good[:-50], json.dumps(repeated)):
+        with pytest.raises(passport.PassportError):
+            passport.check_passport(text, ledger)
+
+
+# ----------------------------------------------------------------------- attacks
+
+
+@pytest.mark.parametrize("evidence", [False, True])
+def test_which_cheats_are_noticed(evidence: bool) -> None:
+    honest = attacks.signals(attacks.build_world(1, evidence))
+    assert honest == (set() if evidence else {"unconfirmed rebuild 0"}), "no false alarms"
+    missed = {name for name, noticed in attacks.run_trial(1, evidence).items() if not noticed}
+    always_missed = {
+        "records are cut off before they are anchored",
+        "a false rebuild is confirmed by an accomplice",
+        "the machine's latest reading is left out",
+    }
+    needs_evidence = {"hours are typed too low", "a rebuild is signed but never done"}
+    assert missed == always_missed | (set() if evidence else needs_evidence)
 
 
 # --------------------------------------------------------------------- dashboard
